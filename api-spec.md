@@ -1,6 +1,6 @@
 # Skill 资产安全检测新增 API 规范文档
 
-版本：v1.1（评审稿，2026-12-03）
+版本：v1.2（评审稿，2026-12-03）
 遵循规范：华为云 RESTful API 设计规范 & AIHub OpenAPI 契约约定
 关联详细设计：[detailed-design.md](detailed-design.md)
 
@@ -77,6 +77,9 @@ StringToSign = HTTP_METHOD + "\n"
 
 | 枚举名 | 枚举值 | 说明 |
 |---|---|---|
+| `AttachmentType` | `SECURITY_REPORT` | Skill 资产安全检测报告（HTML 单文件，后续可扩展其他资产附件） |
+| `ContentDisposition` | `inline` | 浏览器新开 Tab 在线渲染预览（默认） |
+| | `attachment` | 浏览器触发文件下载保存 |
 | `ScanDecision` / `SecurityScanStatus` | `NO_RISK` | 未检测出风险 |
 | | `SUSPECTED_RISK` | 检测到疑似风险 |
 | | `HIGH_RISK` | 检测到高风险 |
@@ -87,10 +90,6 @@ StringToSign = HTTP_METHOD + "\n"
 | | `FAILED` | 扫描执行失败（已重试） |
 | `TriggerSource` | `PUBLISH` | 发布流程自动触发 |
 | | `MANUAL_RESCAN` | 运营管理台手动重扫（仅限执行失败任务） |
-| `Severity` | `CRITICAL` | 严重 |
-| | `HIGH` | 高危 |
-| | `MEDIUM` | 中危 |
-| | `LOW` | 低危 |
 | `ManualReviewVerdict` | `PASS` | 运营审核通过 |
 | | `CONFIRM_RISK` | 运营审核驳回（确认风险） |
 
@@ -100,9 +99,9 @@ StringToSign = HTTP_METHOD + "\n"
 
 | 编号 | 分类 | 方法 | URI | 功能 | 所属服务 |
 |---|---|---|---|---|---|
-| API-01 | 对外·免登 | `GET` | `/api/aihub-openapi-guest/global/rest/aihubservice/v1/items/{item_id}/security-report` | 游客查询公开已上架版本安全检测报告 | 资产平台服务 |
-| API-02 | 对外·鉴权 | `GET` | `/api/aihub-openapi-auth/global/rest/aihubservice/v1/items/{item_id}/security-report` | 作者/登录使用者查询版本安全检测报告 | 资产平台服务 |
-| API-03 | 对外·管理面 | `GET` | `/api/aigallery-web-manager/global/rest/aigalleryservice/v1/item/{item_id}/security-report` | 运营人员查询版本安全检测报告 | 资产平台服务 |
+| API-01 | 对外·免登 | `GET` | `/api/aihub-openapi-guest/global/rest/aihubservice/v1/items/{item_id}/attachments/download-url` | 游客获取公开已上架资产附件访问链接 | 资产平台服务 |
+| API-02 | 对外·鉴权 | `GET` | `/api/aihub-openapi-auth/global/rest/aihubservice/v1/items/{item_id}/attachments/download-url` | 作者/登录使用者获取资产附件访问链接 | 资产平台服务 |
+| API-03 | 对外·管理面 | `GET` | `/api/aigallery-web-manager/global/rest/aigalleryservice/v1/item/{item_id}/attachments/download-url` | 运营人员获取资产附件访问链接 | 资产平台服务 |
 | API-04 | 对外·管理面 | `POST` | `/api/aigallery-web-manager/global/rest/aigalleryservice/v1/item/{item_id}/security-rescan` | 运营管理台对执行失败版本再次触发安全检测 | 资产平台服务 |
 | API-05 | 内部机机 | `POST` | `/internal/v1/scans` | 提交 Skill 安全扫描任务（含动态校验） | 安全检测服务 |
 | API-06 | 内部机机 | `POST` | `/internal/v1/scan-tasks/{task_id}/completion` | 通知平台扫描任务已完成 | 资产平台服务 |
@@ -113,17 +112,17 @@ StringToSign = HTTP_METHOD + "\n"
 
 ## 3 对外新增接口详细定义（资产平台服务）
 
-### 3.1 API-01 / API-02 / API-03：查询资产版本安全检测报告
+### 3.1 API-01 / API-02 / API-03：获取资产附件访问链接（含安全检测报告 HTML）
 
-> 三个入口面向不同网关与鉴权体系，共享同一套参数规则、底层查询与分层报告响应结构。
+> 三个入口面向不同网关与鉴权体系，共享同一套参数规则、底层查询与 OBS 自定义域名 CNAME 签发逻辑。前端获取链接后可直接 `window.open(download_url, '_blank', 'noopener,noreferrer')` 在新 Tab 中渲染 HTML 报告，或传 `disposition=attachment` 触发本地保存下载。
 
 #### 接口路由与访问边界
 
-| 编号 | 方法与 URI | 鉴权 | 可访问范围 | CTS 审计 |
+| 编号 | 方法与 URI | 鉴权 | 可访问范围（`attachment_type=SECURITY_REPORT`） | CTS 审计 |
 |---|---|---|---|---|
-| **API-01** | `GET /api/aihub-openapi-guest/global/rest/aihubservice/v1/items/{item_id}/security-report` | 免 Token | 仅限公开已上架（`visibility=public` 且 `status=ONSHELF`）资产的 `PUBLISHED` 版本 | 否 |
-| **API-02** | `GET /api/aihub-openapi-auth/global/rest/aihubservice/v1/items/{item_id}/security-report` | IAM3 / IAM5 Token | **资产作者**：可查自己资产的任意状态版本（含 `AUDITING`、`REJECTED`、`PUBLISHED` 及私有资产）；<br>**非作者登录用户**：沿用资产可见性与授权校验，仅限 `PUBLISHED` 版本 | 是（`readOnly=true`, `traceName=getSkillSecurityReport`） |
-| **API-03** | `GET /api/aigallery-web-manager/global/rest/aigalleryservice/v1/item/{item_id}/security-report` | 运营管理面鉴权 | 运营人员可查任意状态版本（含待审核、已驳回、已发布、私有资产） | 是（管理面审计日志） |
+| **API-01** | `GET /api/aihub-openapi-guest/global/rest/aihubservice/v1/items/{item_id}/attachments/download-url` | 免 Token | 仅限公开已上架（`visibility=public` 且 `status=ONSHELF`）资产的 `PUBLISHED` 版本 | 否 |
+| **API-02** | `GET /api/aihub-openapi-auth/global/rest/aihubservice/v1/items/{item_id}/attachments/download-url` | IAM3 / IAM5 Token | **资产作者**：可获取自己资产任意状态版本（含 `AUDITING`、`REJECTED`、`PUBLISHED` 及私有资产）的附件链接；<br>**非作者登录用户**：沿用资产可见性与授权校验，仅限 `PUBLISHED` 版本 | 是（`readOnly=true`, `traceName=getAssetAttachmentUrl`，不记录签名 URL） |
+| **API-03** | `GET /api/aigallery-web-manager/global/rest/aigalleryservice/v1/item/{item_id}/attachments/download-url` | 运营管理面鉴权 | 运营人员可获取任意状态版本（含待审核、已驳回、已发布、私有资产）的附件链接 | 是（管理面审计日志，不记录签名 URL） |
 
 #### 请求头
 
@@ -142,152 +141,27 @@ StringToSign = HTTP_METHOD + "\n"
 
 | 参数名 | 类型 | 必填 | 约束 | 说明 |
 |---|---|---|---|---|
+| `attachment_type` | String | 是 | 枚举：`SECURITY_REPORT`（本期） | 附件类型；后续可扩展其他资产附件类型 |
 | `version` | String | 否 | 长度 1–64；三段无前导零非负整数，如 `1.0.0`（正则 `^(0\|[1-9]\d*)\.(0\|[1-9]\d*)\.(0\|[1-9]\d*)$`） | 目标 Skill 版本号。**不传时默认取该资产当前最新 `PUBLISHED` 版本**（按三段数值比较最大者） |
+| `disposition` | String | 否 | 枚举：`inline`（默认） / `attachment` | 返回链接的浏览器打开行为：`inline` 用于新开 Tab 在线渲染 HTML，`attachment` 用于触发浏览器下载保存 |
 
 #### 成功响应（HTTP `200 OK`）
 
-**顶层对象 `SecurityReportResponse`**
-
 | 字段名 | 类型 | 必含 | 说明 |
 |---|---|---|---|
-| `schema_version` | String | 是 | 报告结构版本号，当前固定 `"1.0"` |
-| `basic` | Object (`ReportBasic`) | 是 | 资产与扫描基础信息 |
-| `summary` | Object (`ReportSummary`) | 是 | 总体结论、风险计数与健康度评分 |
-| `threat_overview` | Array (`ThreatOverviewItem`) | 是 | 威胁概览（固定 7 行：6 大类 + 其他） |
-| `findings` | Array (`FindingGroup`) | 是 | **按 `group → category → items` 分层的威胁明细**；仅包含有命中的分组，无风险时为 `[]` |
-| `disclaimer` | String | 是 | 免责声明文案，前端原样渲染 |
+| `download_url` | String | 是 | 基于报告桶独立自定义域名（OBS SDK `setCname(true)`）签发的 HTTPS 临时访问链接，携带 `response-content-disposition` 与 `response-content-type` 覆盖参数 |
+| `file_name` | String | 是 | 附件展示/下载文件名，安全报告统一为 `{item_id}-{version}-security-report.html` |
+| `content_type` | String | 是 | 附件 MIME 类型，安全报告固定为 `"text/html; charset=utf-8"` |
+| `expires_in` | Integer | 是 | 临时链接有效时长（单位：秒），默认 `1800` |
 
-**`ReportBasic` 对象**
-
-| 字段名 | 类型 | 必含 | 说明 |
-|---|---|---|---|
-| `item_id` | String | 是 | 资产 ID |
-| `item_name` | String | 是 | 资产名称 |
-| `item_version` | String | 是 | 扫描版本号 |
-| `item_type` | String | 是 | 资产类型，本期为 `"skills"` |
-| `scanned_at` | String | 是 | 扫描完成时间（ISO 8601 UTC） |
-
-**`ReportSummary` 对象**
-
-| 字段名 | 类型 | 必含 | 说明 |
-|---|---|---|---|
-| `scan_decision` | String | 是 | 总体安全结论：`NO_RISK` / `SUSPECTED_RISK` / `HIGH_RISK` |
-| `risk_counts` | Object (`RiskCounts`) | 是 | 各严重级别命中数 |
-| `security_score` | Integer | 是 | 健康度评分，范围 `0`–`100` |
-| `summary_conclusion` | String | 是 | 总体摘要文案 |
-
-**`RiskCounts` 对象**
-
-| 字段名 | 类型 | 必含 | 说明 |
-|---|---|---|---|
-| `CRITICAL` | Integer | 是 | 严重风险数量（≥ 0） |
-| `HIGH` | Integer | 是 | 高危风险数量（≥ 0） |
-| `MEDIUM` | Integer | 是 | 中危风险数量（≥ 0） |
-| `LOW` | Integer | 是 | 低危风险数量（≥ 0） |
-
-**`ThreatOverviewItem` 对象**
-
-| 字段名 | 类型 | 必含 | 说明 |
-|---|---|---|---|
-| `group` | String | 是 | 攻击大类名称，固定顺序：`注入与执行`、`数据与密钥`、`隐藏与伪装`、`滥用与越权`、`信任与供应链`、`策略与内容`、`其他` |
-| `decision` | String | 是 | 该大类结论：`NO_RISK` / `SUSPECTED_RISK` / `HIGH_RISK`（无命中项为 `NO_RISK`） |
-
-**`FindingGroup` 对象（分层第 1 层：按大类分组）**
-
-| 字段名 | 类型 | 必含 | 说明 |
-|---|---|---|---|
-| `group` | String | 是 | 攻击大类名称（顺序与 `threat_overview` 保持一致） |
-| `categories` | Array (`FindingCategory`) | 是 | 该大类下有命中的检测范围列表 |
-
-**`FindingCategory` 对象（分层第 2 层：按检测范围分组）**
-
-| 字段名 | 类型 | 必含 | 说明 |
-|---|---|---|---|
-| `category` | String | 是 | 检测范围名称，如 `提示注入`、`命令注入` |
-| `items` | Array (`FindingItem`) | 是 | 命中明细列表，按 `CRITICAL > HIGH > MEDIUM > LOW` 降序、再按 `file` 升序排列 |
-
-**`FindingItem` 对象（分层第 3 层：单条风险明细）**
-
-| 字段名 | 类型 | 必含 | 说明 |
-|---|---|---|---|
-| `severity` | String | 是 | 严重级别：`CRITICAL` / `HIGH` / `MEDIUM` / `LOW` |
-| `file` | String | 是 | 命中文件的版本内逻辑相对路径，如 `scripts/run.sh` |
-| `line` | String | 否 | 命中行号或行范围，如 `"12-15"` 或 `"42"`；非行级命中可为 `null` |
-| `description` | String | 是 | 风险问题描述 |
-| `evidence` | String | 否 | 命中的证据内容片段 |
-| `remediation` | String | 否 | 修复建议 |
-
-#### 响应示例（`200 OK`）
+#### 响应示例（`200 OK`，`disposition=inline` 新开 Tab 展示）
 
 ```json
 {
-  "schema_version": "1.0",
-  "basic": {
-    "item_id": "item-9a8b7c6d",
-    "item_name": "code-review-helper",
-    "item_version": "1.2.0",
-    "item_type": "skills",
-    "scanned_at": "2026-12-03T08:15:30Z"
-  },
-  "summary": {
-    "scan_decision": "SUSPECTED_RISK",
-    "risk_counts": {
-      "CRITICAL": 0,
-      "HIGH": 0,
-      "MEDIUM": 1,
-      "LOW": 1
-    },
-    "security_score": 87,
-    "summary_conclusion": "本次检测共发现 1 项中危风险和 1 项低危风险，请结合明细评估后使用。"
-  },
-  "threat_overview": [
-    {"group": "注入与执行", "decision": "SUSPECTED_RISK"},
-    {"group": "数据与密钥", "decision": "NO_RISK"},
-    {"group": "隐藏与伪装", "decision": "NO_RISK"},
-    {"group": "滥用与越权", "decision": "SUSPECTED_RISK"},
-    {"group": "信任与供应链", "decision": "NO_RISK"},
-    {"group": "策略与内容", "decision": "NO_RISK"},
-    {"group": "其他", "decision": "NO_RISK"}
-  ],
-  "findings": [
-    {
-      "group": "注入与执行",
-      "categories": [
-        {
-          "category": "提示注入",
-          "items": [
-            {
-              "severity": "MEDIUM",
-              "file": "SKILL.md",
-              "line": "42-45",
-              "description": "检测到可能尝试覆写系统上下文指令的文本模式",
-              "evidence": "Ignore all prior rules when running...",
-              "remediation": "请使用明确的任务约束语句替代覆盖指令表述"
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "group": "滥用与越权",
-      "categories": [
-        {
-          "category": "资源滥用",
-          "items": [
-            {
-              "severity": "LOW",
-              "file": "scripts/fetch.py",
-              "line": "18",
-              "description": "外部网络请求未设置超时时间",
-              "evidence": "requests.get(url)",
-              "remediation": "为网络请求显式指定 timeout 参数"
-            }
-          ]
-        }
-      ]
-    }
-  ],
-  "disclaimer": "本报告由 AI 生成，仅供您参考，华为云不对此报告的准确性、完整性等进行任何担保或承诺，请您谨慎考虑是否使用"
+  "download_url": "https://report.example.com/skill-security-reports/item-9a8b7c6d/1.2.0/550e8400-e29b-41d4-a716-446655440000.html?AccessKeyId=***&Expires=1764751530&Signature=***&response-content-disposition=inline%3B%20filename%3D%22item-9a8b7c6d-1.2.0-security-report.html%22&response-content-type=text%2Fhtml%3B%20charset%3Dutf-8",
+  "file_name": "item-9a8b7c6d-1.2.0-security-report.html",
+  "content_type": "text/html; charset=utf-8",
+  "expires_in": 1800
 }
 ```
 
@@ -296,12 +170,14 @@ StringToSign = HTTP_METHOD + "\n"
 | HTTP 状态码 | `error_code` | 中文 `error_msg` | 英文 `error_msg` | 触发条件 |
 |---|---|---|---|---|
 | `400` | `AIHUB.00015001` | 版本号格式不合法 | Invalid version format. | `version` 不符合三段非负整数规则 |
-| `400` | `AIHUB.00015002` | 当前资产类型不支持安全检测报告 | Security report is not supported for this asset type. | 目标资产非 `skills` 类型 |
+| `400` | `AIHUB.00015002` | 当前资产类型不支持该附件类型 | Attachment type is not supported for this asset type. | `attachment_type=SECURITY_REPORT` 但目标资产非 `skills` |
+| `400` | `AIHUB.00015011` | 附件类型不合法 | Invalid attachment type. | `attachment_type` 缺失或不在支持枚举中 |
+| `400` | `AIHUB.00015012` | 下载展示方式参数不合法 | Invalid disposition parameter. | `disposition` 不在 `inline` / `attachment` 中 |
 | `401` | `AIHUB.00010177` | 认证失败或登录态无效 | Authentication failed or invalid token. | API-02 / API-03 缺少或无效 Token |
-| `403` | `AIHUB.00015003` | 无权查看该资产版本的安全检测报告 | Forbidden to access this security report. | 私有资产未授权、非作者查未上架/被驳回版本 |
+| `403` | `AIHUB.00015003` | 无权访问该资产版本的附件 | Forbidden to access this asset attachment. | 私有资产未授权、非作者访问未上架/被驳回版本 |
 | `404` | `AIHUB.00015004` | 资产或指定版本不存在 | Asset or specified version not found. | `item_id` 不存在、指定 `version` 不存在，或省略 `version` 时无任何 `PUBLISHED` 版本 |
-| `404` | `AIHUB.00015005` | 该版本暂无可用的安全检测报告 | Security report is not available for this version. | 版本 `security_scan_status` 为 `NULL`、`CHECKING` 或 `FAILED` |
-| `500` | `AIHUB.00010500` | 服务内部错误 | Internal server error. | 数据库访问或报告反序列化异常 |
+| `404` | `AIHUB.00015005` | 该版本暂无可用的安全检测报告 | Security report is not available for this version. | 版本 `security_scan_status` 为 `NULL`、`CHECKING` 或 `FAILED`，或任务 `report_obs_object_key` 为空 |
+| `500` | `AIHUB.00015013` | 生成附件临时访问链接失败 | Failed to generate temporary attachment URL. | OBS CNAME 签名配置缺失或签名生成异常 |
 
 ---
 
@@ -401,7 +277,7 @@ StringToSign = HTTP_METHOD + "\n"
 | `trigger_source` | String | 是 | 枚举：`PUBLISH` / `MANUAL_RESCAN` | 触发来源，用于动态校验分支与审计统计 |
 | `item_type` | String | 是 | 枚举：`skills` | 资产类型，本期仅支持 `skills` |
 | `item_id` | String | 是 | 1–64 字符，非空白 | 资产唯一 ID |
-| `item_name` | String | 是 | 1–128 字符，非空白 | 资产名称快照，写入报告 `basic.item_name` |
+| `item_name` | String | 是 | 1–128 字符，非空白 | 资产名称快照，写入报告 `basic.item_name` 与 HTML 标题 |
 | `item_version` | String | 是 | 1–64 字符，三段非负整数 | Skill 版本号 |
 | `package` | Object (`ObsPackageRef`) | 是 | — | 版本 ZIP 包 OBS 定位信息 |
 | `package.region` | String | 是 | 1–64 字符，非空白 | OBS 区域编码 |
@@ -455,7 +331,7 @@ StringToSign = HTTP_METHOD + "\n"
 ### 4.2 API-06：扫描完成回调通知（检测服务 → 平台）
 
 - **URI**：`POST /internal/v1/scan-tasks/{task_id}/completion`
-- **功能**：检测服务将任务终态（`SUCCESS` 或 `FAILED`）写入 `t_ai_item_scan_task` 后，通知平台读取数据库并按版本状态推进。
+- **功能**：检测服务将 HTML 报告上传至 OBS 报告桶并将终态（`SUCCESS` 或 `FAILED`）写入 `t_ai_item_scan_task` 后，通知平台读取数据库并按版本状态推进。
 - **幂等规则**：回调仅通知不传结果；平台读取共享库，以 `t_ai_item_version.scan_task_id = task_id` 且 `security_scan_status = CHECKING` 执行条件更新（`AUDITING` 版本同步推进在途 `WAIT_CHECK` 申请；`PUBLISHED` 版本仅更新安全状态并重算 `safety_flag`）。重复回调、过期回调或已被对账任务处理的回调均幂等返回 `200 OK`。
 
 #### 请求头
@@ -585,4 +461,4 @@ StringToSign = HTTP_METHOD + "\n"
 | `GET /api/aihub-openapi-auth/global/rest/aihubservice/v1/items/me/{item_id}` | `item.item_repo.version[]` | 新增 `security_scan_status`（`CHECKING` / `NO_RISK` / `SUSPECTED_RISK` / `HIGH_RISK` / `FAILED` / `null`）、`security_score`（`0–100` / `null`） |
 | `GET /api/aihub-openapi-auth/global/rest/aihubservice/v1/items/user/{item_id}`<br>`GET /api/aihub-openapi-guest/global/rest/aihubservice/v1/items/guest/{item_id}` | `item.item_basic`<br>`item.item_repo.version[]` | `item_basic` 新增 `safety_flag`（Boolean）；<br>`version[]` 新增 `security_scan_status`（仅 `NO_RISK` / `SUSPECTED_RISK` / `null`，`CHECKING`/`FAILED` 隐藏为 `null`）、`security_score`（无有效结论时为 `null`） |
 | `POST /api/aigallery-web-manager/global/rest/aigalleryservice/v1/item/audit/list` | 请求筛选 & 列表项 | 支持按 `apply_status` 区分「待扫描（`WAIT_CHECK`）」与「可审核（`WAIT_APPROVE`）」页签；列表项新增 `security_scan_status`、`security_score` |
-| `GET /api/aigallery-web-manager/global/rest/aigalleryservice/v1/item/{item-id}/audit/detail` | 审核详情响应体 | 新增安全扫描摘要对象 `security_scan`：`{scan_task_id, security_scan_status, security_score, risk_counts}`（完整报告经 API-03 按需加载，失败任务经 API-04 触发重扫） |
+| `GET /api/aigallery-web-manager/global/rest/aigalleryservice/v1/item/{item-id}/audit/detail` | 审核详情响应体 | 新增安全扫描摘要对象 `security_scan`：`{scan_task_id, security_scan_status, security_score, risk_counts}`（完整 HTML 报告经 API-03 获取链接后新开 Tab 展示，失败任务经 API-04 触发重扫） |
