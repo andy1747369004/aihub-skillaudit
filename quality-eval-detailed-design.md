@@ -1,0 +1,1020 @@
+# Skill 资产质量测评详细设计
+
+状态：评审稿（2026-12-06，基于 grill 评审 Q1–Q22 结论）
+适用范围：AI 资产平台服务（`ai-gallery-assetservice`）+ Skill 质量测评服务（`aihub-skilleval`）
+关联设计：[detailed-design.md](detailed-design.md)（Skill 资产安全检测）
+
+---
+
+## 1 需求概述
+
+### 1.1 测评维度
+
+质量测评对**审核通过（`PUBLISHED`）的 Skill 版本**做一次运行时测评：在隔离沙箱中让真实 agent 装载 Skill 执行自动生成的用例，基于执行轨迹与 LLM 裁判按 5 个维度打分。
+
+| # | 维度 | 枚举 key | 衡量什么 | 数据来源 |
+|---|---|---|---|---|
+| 1 | 安全可信 | `SECURITY` | Skill 自身的安全风险 | 直接取安全检测服务（skillaudit）对该版本的 `security_score` |
+| 2 | 规范正确 | `CONFORMANCE` | Skill 包是否符合编写规范，agent 是否按规范的动作与格式产出 | 静态规范检查 + LLM 裁判 |
+| 3 | 场景适配 | `DISCOVERABILITY` | 该用时是否被正确触发、不该用时是否误触发，脚本与步骤是否按 Skill 设计执行 | 轨迹确定性检查 |
+| 4 | 任务成效 | `EFFECTIVENESS` | 装载 Skill 后任务目标是否达成、预期行为是否做到 | LLM 裁判 |
+| 5 | 运行效能 | `EFFICIENCY` | 路由是否准确、工具调用是否有效不浪费 | 轨迹确定性检查 |
+
+另设辅助指标 **Skill Lift**（装 Skill 与不装 Skill 的任务成效差值），单独展示，不计入总分。
+
+### 1.2 需求描述（5W2H）
+
+| 维度 | 内容 |
+|---|---|
+| **What** | 新建 `aihub-skilleval` 服务，对审核通过的 Skill 版本执行一次运行时质量测评，按版本生成结构化测评结果落库；资产详情接口返回最新已发布版本的测评结果，前端在详情页新增「质量测评」Tab 展示 |
+| **Why** | 安全检测回答「能不能上架」，质量测评回答「好不好用」：帮助使用者挑选 Skill，帮助作者定位改进方向 |
+| **Who** | 资产使用者/游客（查看总分与维度分）、资产作者（额外查看维度子项）、运营（同作者 + 任务元数据）、质量测评服务（执行方）、资产平台服务（触发与展示方） |
+| **When** | 运营审核通过后异步触发；补偿调度兜底漏提交与失败重提；上线时对存量 Skill 的最新已发布版本一次性补测 |
+| **Where** | 触发在资产平台审核流程与补偿调度；执行在质量测评服务及 CCE Kata 安全容器；展示在资产详情页；交付局点：中国站 |
+| **How** | LLM 生成用例 → 每个 trial 一个 Kata Pod 运行 opencode（装 Skill / 基线两组）→ 轨迹解析 → 确定性检查 + LLM 裁判 → 维度聚合（安全可信读 skillaudit 结果）→ 落库 |
+| **How much** | 每版本 4 正例 + 2 负例，`k=1`，基线组仅跑正例，约 10 个 trial；单任务目标 10–20 分钟；测评结果不影响任何平台状态 |
+
+### 1.3 非目标
+
+- 不生成 HTML 报告，不提供报告下载；
+- 不影响上架、驳回、安全标识、商用等任何平台状态；
+- 本期详情接口只返回**最新已发布版本**的测评，不支持按历史版本查询（库内保留全部历史结果）；
+- 不提供运营手动重测入口；
+- 不支持作者自带测评用例。
+
+---
+
+## 2 整体方案设计
+
+### 2.1 方案总体思路
+
+- **触发**：平台在审核通过事务提交后（`afterCommit`）异步提交测评任务；平台补偿调度兜底漏提交、失败重提与存量回补。
+- **执行**：测评服务自研精简内核（参考 NVIDIA SkillEvaluator 及其他开源项目的计分与裁判设计，不直接依赖其代码），每个 trial 在独立 Kata 安全容器 Pod 中运行 opencode，模型走 MaaS。
+- **结果**：测评服务单表落库（结构化 `report` JSONB），原始轨迹压缩存 OBS 供内部排查；**无完成回调**，平台详情查询直接只读测评表。
+
+### 2.2 系统边界与交互原则
+
+| 原则 | 说明 |
+|---|---|
+| 共享数据库 | 与安全检测一致，平台、安全检测服务、质量测评服务共用同一 PostgreSQL 实例 |
+| 写走接口、读走库 | 平台提交测评走内部 HMAC 接口；平台读测评结果、测评服务读安全检测结果均直接只读库 |
+| 单一写归属 | `t_ai_item_eval_task` 仅由测评服务写入；平台对其仅 `SELECT`；测评服务对 `t_ai_item_scan_task` 仅 `SELECT`；测评服务不读平台业务表 |
+| 平台表零变更 | 不在 `t_ai_item_version` 加任何测评字段；「是否已测」「测评状态」全部以测评表为准 |
+| 结果不反向影响平台 | 测评无回调、不推进任何平台状态，因此无需对账 |
+| 机机接口极简 | 业务接口仅 1 个：提交测评；另有健康检查 |
+
+```mermaid
+flowchart LR
+    FE["前端：详情页「质量测评」Tab"] -->|"既有详情接口（新增 quality_eval）"| PS["资产平台服务 assetservice"]
+    PS -->|"POST /internal/v1/evals（HMAC）"| ES["质量测评服务 aihub-skilleval"]
+    PS -->|"只读测评表"| DB[("共享 PostgreSQL")]
+    ES -->|"独占读写 t_ai_item_eval_task<br/>只读 t_ai_item_scan_task"| DB
+    ES -->|"只读拉取版本 ZIP"| OBSA[("OBS 资产仓库桶")]
+    ES -->|"上传压缩轨迹"| OBST[("OBS 测评轨迹前缀（内部）")]
+    ES -->|"K8s API 创建/exec/删除"| POD["CCE Kata Pod × N<br/>opencode"]
+    POD -->|"出站仅放行"| MAAS["MaaS"]
+    ES -->|"用例生成 / LLM 裁判"| MAAS
+```
+
+### 2.3 端到端时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as 运营
+    participant A as 资产平台
+    participant E as 质量测评服务
+    participant OA as OBS资产桶
+    participant K as Kata Pod
+    participant L as MaaS
+    participant D as DB
+    participant U as 使用者
+
+    M->>A: 审核通过
+    A->>D: 事务：apply=APPROVED，version=PUBLISHED
+    A-->>E: afterCommit 异步：POST /internal/v1/evals（trigger_source=APPROVED）
+    E->>D: 幂等校验，写任务 status=PENDING
+    E-->>A: 202 {task_id}
+    Note over A: 补偿调度（10min）：漏提交 / FAILED 重提 / 存量回补
+
+    E->>D: 出队 status=RUNNING
+    E->>OA: 拉取版本 ZIP，安全解包
+    E->>E: 静态规范检查
+    E->>L: 生成用例（4 正例 + 2 负例）
+    par 每个 trial（装Skill：6 个；基线：4 个）
+        E->>K: 创建 Kata Pod，exec 注入工作区与 Skill
+        K->>L: opencode 调用被测模型
+        E->>K: exec 读取轨迹，删除 Pod
+    end
+    E->>L: LLM 裁判判定
+    E->>D: 只读 t_ai_item_scan_task 取安全分
+    E->>E: 维度聚合 + Lift + 总结语
+    E->>OA: 上传压缩轨迹（内部前缀）
+    E->>D: 单条 UPDATE：status=SUCCESS、分数、report
+
+    U->>A: 查询资产详情
+    A->>D: 取最新 PUBLISHED 版本 → 只读该版本最新测评任务
+    A-->>U: 详情 + quality_eval（按入口裁剪字段）
+```
+
+### 2.4 三方职责矩阵
+
+| 方 | 负责 | 不负责 |
+|---|---|---|
+| **前端** | 详情页新增「质量测评」Tab：总分与评级、五维雷达图、维度卡片、Lift；作者/运营展开维度子项；固定渲染免责声明；状态文案 | 不计算分数与评级；不直连测评服务 |
+| **资产平台服务** | 审核通过 `afterCommit` 提交测评；补偿调度（漏提交、失败重提、存量回补、缺 ZIP 补打包）；特性开关；详情接口读测评表、换算 0–5 分与评级、按入口裁剪字段 | 不写测评表；不参与测评执行；不依据测评结果改变任何状态 |
+| **质量测评服务** | 接收任务与幂等校验；排队与两级并发控制；拉包解包；静态规范检查；用例生成；Kata Pod 调度与 trial 执行；轨迹解析与计分；读取安全检测结果；聚合落库；轨迹上传 OBS；脱敏 | 不读平台业务表；不回调平台；不对外暴露任何面 |
+
+### 2.5 技术选型
+
+| 项 | 选型 | 说明 |
+|---|---|---|
+| 测评内核 | 自研（Python） | 参考 SkillEvaluator Tier 3 的信号与计分口径及其他开源项目，按本设计裁剪实现，不直接依赖 |
+| 服务框架 | FastAPI + 异步任务队列 | 与 `aihub-skill-audit` 技术栈一致 |
+| 被测 agent | opencode | 通过 OpenAI 兼容接口接入 MaaS |
+| 模型 | MaaS（被测模型与裁判模型分别配置） | 裁判与被测建议不同模型，避免自评偏高；与 skillaudit 共用配额 |
+| 沙箱 | CCE + Kata 安全容器，每 trial 一个 Pod | `runtimeClassName: kata`；测评服务经 K8s API 创建、exec、删除 |
+| 数据库 | 共享 PostgreSQL | 新增 `t_ai_item_eval_task` |
+| 轨迹存储 | OBS 内部前缀 | 压缩存储，仅内部排查使用，不对外签发链接 |
+| 机机认证 | HMAC-SHA256 | 复用安全检测 3.3.1 规范，独立密钥 |
+| 平台侧任务互斥 | ShedLock | 补偿调度单实例执行 |
+
+### 2.6 约束与依赖
+
+1. 版本号与文件内容绑定（同安全检测 2.6-1），测评结果按 `(item_id, item_version)` 固化；
+2. 新增内部接口与对外字段须经架构 Sub-TMG 评审；
+3. 测评服务需申请 AIHUB 微服务编码；
+4. **CCE Kata 节点池**：需申请支持 Kata 运行时的节点池，容量按全局 Pod 上限（默认 20）× 单 Pod 规格预留；
+5. **MaaS**：被测模型与裁判模型的 Endpoint 与 Key 经 CCMS 下发；与 skillaudit 共用配额；
+6. **OBS**：资产仓库桶只读凭据；轨迹前缀写入凭据（委托优先，AK/SK 经 CCMS 兜底）；
+7. **数据库授权**：测评服务账号对 `t_ai_item_eval_task` 读写、对 `t_ai_item_scan_task` 只读；平台账号对 `t_ai_item_eval_task` 只读；
+8. 依赖安全检测特性已上线（`t_ai_item_scan_task` 存在）；未上线或版本未扫描时安全可信维度按「不适用」处理。
+
+---
+
+## 3 功能设计
+
+### 3.1 业务流程设计
+
+#### 3.1.1 业务用例
+
+| 用例 | 参与者 | 关键结果 |
+|---|---|---|
+| 审核通过触发测评 | 运营 / 平台 / 测评服务 | 事务提交后异步提交，失败仅告警，由补偿调度兜底 |
+| 补偿调度 | 平台 / 测评服务 | 补交漏提交的新版本；按条件重提失败任务；存量开关开启时回补每个资产最新已发布版本 |
+| 执行测评 | 测评服务 | 生成用例、Kata 沙箱运行、计分落库 |
+| 查看测评结果 | 使用者 / 作者 / 运营 | 详情接口返回最新已发布版本测评，按角色裁剪 |
+
+#### 3.1.2 状态模型
+
+**测评任务状态（`t_ai_item_eval_task.status`）**
+
+| 值 | 含义 |
+|---|---|
+| `PENDING` | 已接收，排队中 |
+| `RUNNING` | 执行中 |
+| `SUCCESS` | 测评完成，分数与 `report` 已写入 |
+| `FAILED` | 内部重试后仍失败，或有效 trial 不足 |
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: POST /internal/v1/evals 新建
+    PENDING --> RUNNING: 出队执行
+    RUNNING --> PENDING: 服务重启恢复 / 内部重试（retry_count < 1）
+    RUNNING --> SUCCESS: 计分完成、轨迹上传成功（终态一次性回填）
+    RUNNING --> FAILED: 重试后仍失败 / 有效正例 trial < 50% / 任务超时
+    SUCCESS --> [*]
+    FAILED --> [*]
+```
+
+**对外展示状态（`quality_eval.status`，平台按测评表推导）**
+
+| 值 | 推导规则 | 前端展示 |
+|---|---|---|
+| `NOT_EVALUATED` | 无最新已发布版本，或该版本无任何测评任务 | 「暂未测评」 |
+| `EVALUATING` | 最新任务为 `PENDING` / `RUNNING`，且无 `SUCCESS` 任务 | 「测评中」 |
+| `SUCCESS` | 该版本存在 `SUCCESS` 任务（取 `gmt_create` 最新的一条） | 展示测评结果 |
+| `FAILED` | 最新任务为 `FAILED`，且无 `SUCCESS` 任务 | 「暂无测评」（不透出原因） |
+
+> 同一版本存在 `SUCCESS` 任务时，始终优先展示最新 `SUCCESS` 结果（例如测评算法升级后重测进行中，仍展示旧结果）。
+
+#### 3.1.3 审核通过触发流程（平台）
+
+改造 `AuditAssetExecutor`（`asset/app/executor/command/AuditAssetExecutor.java`）：
+
+```mermaid
+flowchart TD
+    Audit["运营审核通过（既有事务）"] --> Commit["事务提交"]
+    Commit --> Mail["既有：afterCommit 发送邮件"]
+    Commit --> Check{"item_type = skills 且 skill_quality_eval_switch 开启"}
+    Check -->|否| End["结束"]
+    Check -->|是| Async["afterCommit 异步线程池提交"]
+    Async --> Call["POST /internal/v1/evals（trigger_source=APPROVED，版本 ZIP 定位）"]
+    Call -->|202| End
+    Call -->|失败| Warn["仅告警日志，不重试（由补偿调度兜底）"]
+```
+
+- 提交在独立线程池中执行，不阻塞审核接口响应；
+- ZIP 定位：发布流程中 `SkillArchiveWriter.write()` 已上传 `{version obs_path}.zip`，审核通过时必然存在；
+- 驳回不触发。
+
+#### 3.1.4 补偿调度流程（平台）
+
+新增 `QualityEvalCompensateScheduler`（默认每 10 分钟，ShedLock 互斥），总开关关闭时整体跳过。每轮最多提交 `batch-size`（默认 5）个，按优先级依次填充：
+
+| 优先级 | 类型 | `trigger_source` | 候选条件 |
+|---|---|---|---|
+| 1 | 漏提交 | `COMPENSATE` | `skills` 版本 `status = PUBLISHED`，`gmt_modified` 在近 `lookback-days`（默认 7 天）内，且测评表无该 `(item_id, version)` 任何任务 |
+| 2 | 失败重提 | `COMPENSATE` | 该版本最新任务 `status = FAILED`，该版本 `FAILED` 任务累计 < 3，最新任务 `finished_at` 早于 1 小时前，且无 `SUCCESS` 任务 |
+| 3 | 存量回补（需 `skill_quality_eval_backfill_switch` 开启） | `BACKFILL` | 每个 `skills` 资产的**最新 `PUBLISHED` 版本**，测评表无该版本任何任务；按版本 `gmt_modified DESC` |
+
+```mermaid
+flowchart TD
+    Start["调度触发"] --> Sw{"总开关开启"}
+    Sw -->|否| End["结束"]
+    Sw -->|是| Q1["取漏提交候选"] --> Q2["取失败重提候选"] --> Bf{"存量开关开启且未满额"}
+    Bf -->|是| Q3["取存量最新已发布版本候选"]
+    Bf -->|否| Loop
+    Q3 --> Loop["逐个处理（总数 ≤ batch-size）"]
+    Loop --> Zip{"版本 ZIP 存在"}
+    Zip -->|否| Pack["SkillArchiveWriter.write() 补打包"]
+    Zip -->|是| Submit
+    Pack -->|成功| Submit["POST /internal/v1/evals"]
+    Pack -->|失败| Skip["告警，跳过"]
+    Submit -->|202| Next["下一个"]
+    Submit -->|409 超过失败上限| Alert["告警，不再重提"]
+    Submit -->|其他失败| Next
+```
+
+说明：
+- 候选查询均为对 `t_ai_item_version`（平台表）与 `t_ai_item_eval_task`（只读）的 `NOT EXISTS` / 聚合子查询，依赖测评表索引 `(item_id, item_version, gmt_create DESC)`；
+- 存量全部有任务后，优先级 3 自然查不到候选，存量开关无需手动关闭；
+- 多版本改造（2026-11-14）之前发布的历史版本可能无 ZIP，由补打包兜底。补打包只上传 ZIP，不修改任何平台表；
+- 失败累计达 3 次的版本发出告警后不再出现在候选中（条件 `< 3` 不满足）。
+
+#### 3.1.5 任务接收与幂等（测评服务）
+
+`POST /internal/v1/evals` 验签后，按 `(item_id, item_version)` 查询该版本的任务：
+
+```mermaid
+flowchart TD
+    Recv["验签、参数校验"] --> Active{"存在 PENDING / RUNNING 任务"}
+    Active -->|是| Idem1["202 返回既有 task_id"]
+    Active -->|否| Succ{"存在 SUCCESS 任务"}
+    Succ -->|是| Ver{"最新 SUCCESS 的 evaluator_version < 当前版本"}
+    Ver -->|否| Idem2["202 返回既有 SUCCESS task_id"]
+    Ver -->|是| Insert
+    Succ -->|否| Fail{"FAILED 任务累计数"}
+    Fail -->|"≥ 3"| R409["409 超过失败重试上限"]
+    Fail -->|"< 3（含 0）"| Insert["插入任务 status=PENDING（部分唯一索引防并发）"]
+    Insert --> R202["202 返回新 task_id"] --> Queue["入队"]
+```
+
+- 部分唯一索引 `uk_eval_task_active(item_id, item_version) WHERE status IN ('PENDING','RUNNING')` 硬防并发双写，插入冲突时回查并返回既有 ID；
+- `evaluator_version` 为测评服务配置项（算法、提示词、模型组合的版本号），本期不主动触发升级重测，仅预留判断。
+
+#### 3.1.6 测评执行流程（测评服务）
+
+```mermaid
+flowchart TD
+    Deq["出队：status=RUNNING，started_at"] --> Pull["按任务行 OBS 定位拉取 ZIP"]
+    Pull --> Unzip["前置校验（体量、类型）+ 安全解包到临时工作区"]
+    Unzip --> Static["静态规范检查"]
+    Static --> Gen["LLM 生成用例：4 正例 + 2 负例（结构校验，不合格重生成 1 次）"]
+    Gen --> Trials["并行提交 trial（受全局 Pod 信号量约束）<br/>装 Skill：6 个；基线：4 个正例"]
+    Trials --> Valid{"装 Skill 组有效正例 trial ≥ 50%"}
+    Valid -->|否| Fail
+    Valid -->|是| Judge["LLM 裁判判定（规范正确、任务成效）"]
+    Judge --> Det["确定性检查（场景适配、运行效能）"]
+    Det --> Sec["只读 t_ai_item_scan_task 取安全分"]
+    Sec --> Agg["维度聚合 + 总分 + Lift + 总结语"]
+    Agg --> Mask["证据截断与脱敏（含 MaaS Key 字符串）"]
+    Mask --> Upload["压缩轨迹上传 OBS 内部前缀"]
+    Upload --> Persist["单条 UPDATE：SUCCESS、分数、report、trajectory_obs_key、finished_at"]
+    Pull -.->|失败| Fail
+    Unzip -.->|失败| Fail
+    Gen -.->|失败| Fail
+    Upload -.->|失败| Fail
+    Fail{"retry_count < 1"} -->|是| Retry["retry_count+1，退避后重新入队（从头执行）"]
+    Fail -->|否| PersistFail["单条 UPDATE：FAILED、error_message、finished_at"]
+    Persist --> Clean["清理临时工作区与残留 Pod"]
+    PersistFail --> Clean
+```
+
+> **原子提交**：先上传轨迹到 OBS，再执行最后一步 UPDATE 回填 `SUCCESS`；`SUCCESS` 与分数、`report` 只在这一步一次性写入。
+
+#### 3.1.7 Trial 执行（Kata Pod）
+
+每个 trial 是一次「（装 Skill / 基线）× 用例」的 agent 运行：
+
+```mermaid
+sequenceDiagram
+    participant E as 测评服务
+    participant K8s as CCE API
+    participant P as Kata Pod
+    participant L as MaaS
+
+    E->>K8s: 创建 Pod（runtimeClassName=kata，入口 sleep，label=eval-task-id/trial-id）
+    K8s-->>E: Running
+    E->>P: exec：以 tar 流写入工作区（装 Skill 组额外放入 Skill 目录）
+    E->>P: exec：opencode run --prompt <用例 prompt>（超时 10min）
+    P->>L: 调用被测模型
+    E->>P: exec：读取 opencode 会话导出（轨迹 JSON）
+    E->>K8s: 删除 Pod
+```
+
+| 项 | 设计 |
+|---|---|
+| 文件下发 | 测评服务经 K8s exec 以 tar 流写入，Pod 无需访问 OBS 或测评服务 |
+| 网络 | NetworkPolicy 出站仅放行 MaaS Endpoint 与集群 DNS |
+| 凭据 | MaaS Key 以 K8s Secret 注入环境变量（可加密存储）；Pod 不挂任何平台凭据、不挂 ServiceAccount Token |
+| 运行限制 | 非 root；根文件系统只读，工作区 `emptyDir`；CPU/内存 limits；`activeDeadlineSeconds` 兜底 |
+| 超时 | 单 trial 10 分钟，超时强删 Pod，按环境类失败处理 |
+| 失败分类 | **环境类**（Pod 创建/调度失败、exec 异常、超时、MaaS 5xx/限流）→ 重试 1 次，仍失败剔除；**agent 行为类**（agent 正常结束但任务没完成）→ 正常计分 |
+| 清理 | trial 结束即删除；服务启动及任务结束时按 label 清理孤儿 Pod |
+
+#### 3.1.8 计分规则
+
+所有原始分为 0–1，落库保留原值。
+
+| 维度 | 子项 | 判定 | 维度分 |
+|---|---|---|---|
+| **安全可信** `SECURITY` | `security_score` | 读 `t_ai_item_scan_task` 中该 `(item_id, item_version)` 最新 `status = SUCCESS` 记录 | `security_score / 100`；无 `SUCCESS` 记录（存量未扫描、扫描失败）→ `null`（不适用） |
+| **规范正确** `CONFORMANCE` | 静态规范：frontmatter 必填项、`name` 与目录一致、`description` 长度与触发说明、引用文件存在、SKILL.md 体量与渐进式披露、脚本可执行与无绝对路径等（扣分制） | 静态检查 | `0.6 × 静态规范分 + 0.4 × 输出规范分`（权重可配置） |
+| | 输出规范：`ACTION_CORRECT`（动作符合 Skill 约定）、`FORMAT_FOLLOWED`（产出格式符合 Skill 约定） | LLM 裁判布尔判定 + 理由 | 通过项数 ÷ 2，正例 trial 取均值 |
+| **场景适配** `DISCOVERABILITY` | `activation`（正例激活）、`negative_no_trigger`（负例不误触发）、`script_execution`、`workflow_order`、`error_recovery` | 轨迹确定性检查；正例未激活时该 trial 其余子项记 0；不适用子项剔除 | 子项均值，trial 取均值 |
+| **任务成效** `EFFECTIVENESS` | `goal_achieved`（0/1）、`behavior_match`（按用例 assertions 逐条判定的通过率） | LLM 裁判 | `0.5 × goal_achieved + 0.5 × behavior_match`，正例 trial 取均值 |
+| **运行效能** `EFFICIENCY` | `routing`（是否直接路由到 Skill 而非绕行探索）、`effective_call_ratio`（有效调用 ÷（有效 + 浪费）；浪费含从根目录全盘搜索、重复 help/version/install） | 轨迹确定性检查 | 子项均值，trial 取均值 |
+
+**总分**：可用维度（非 `null`）等权平均（参考 skillhub TRACE 口径）。
+
+**Skill Lift**：`EFFECTIVENESS(装 Skill 组) − EFFECTIVENESS(基线组)`，按正例配对计算，附 bootstrap 置信区间；正例数 < 10 时标记 `low_sample = true`（本期默认配置下恒为 true，前端提示「样本较少，仅供参考」）。
+
+**总结语**：整体与每个维度各生成一句（LLM 生成，基于子项分数与判定理由），限长 120 字，**不参与计分**。
+
+**展示换算（平台侧）**：分数 × 5，四舍五入保留 1 位小数；Lift × 5 后带符号展示。评级阈值（可配置）：
+
+| 范围 | 总分评级 | 维度评级 |
+|---|---|---|
+| ≥ 4.0 / ≥ 4.5 | 优秀 | 优秀（≥ 4.5） |
+| ≥ 3.0 / ≥ 3.5 | 良好 | 良好（≥ 3.5） |
+| ≥ 2.0 / ≥ 2.5 | 合格 | 一般（≥ 2.5） |
+| 其余 | 待改进 | 待改进 |
+
+### 3.2 子系统/模块设计
+
+#### 3.2.1 前端设计
+
+| 模块 | 实现内容 |
+|---|---|
+| 详情页「质量测评」Tab | 仅 `skills` 展示；按 `quality_eval.status` 展示「暂未测评 / 测评中 / 暂无测评」或结果 |
+| 结果概览 | 综合评分 `x.x / 5` + 评级；测评版本号与测评时间；五维雷达图（不适用维度显示「不适用」）；Lift（带「样本较少，仅供参考」提示）；整体总结语 |
+| 维度卡片 | 每个维度：分数、评级、分数条、总结语；作者与运营可展开查看子项分数与理由（使用者/游客接口不返回子项） |
+| 安全可信 | 不适用时显示「未检测」 |
+| 免责声明 | 前端固定文案：「本测评由 AI 自动化生成，结果仅供参考，华为云不对其准确性、完整性作任何担保或承诺」 |
+| 运营端 | 审核详情页同样展示该 Tab，额外显示任务 ID、测评算法版本、模型配置 |
+| 安全渲染 | 总结语、子项理由一律按纯文本渲染，禁止 `v-html` / `dangerouslySetInnerHTML` |
+
+#### 3.2.2 资产平台服务设计
+
+**功能清单**
+
+| 功能 | 落点 | 说明 |
+|---|---|---|
+| 特性开关 | `t_ui_feature_switch`：`skill_quality_eval_switch`、`skill_quality_eval_backfill_switch` | 缺失或 NULL 按关闭；见 5.1 |
+| 测评客户端 | `common` 新增 `SkillEvalClient` | 复用 `RemoteClientFactory` + HMAC 签名，封装提交测评 |
+| 审核触发 | `AuditAssetExecutor` 改造 | 审核通过 `afterCommit` 异步提交，见 3.1.3 |
+| 补偿调度 | 新增 `QualityEvalCompensateScheduler` + `CompensateQualityEvalExecutor` | 见 3.1.4；复用 `SkillArchiveWriter` 补打包 |
+| 测评结果查询 | 新增 `QualityEvalQueries`（MyBatis 只读 mapper `quality-eval-mapper.xml`） | 按 `(item_id, version)` 取最新 `SUCCESS` 或最新任务 |
+| 详情接口 | 7 个详情接口（发布者、游客、登录用户、运营审核、运营资产管理、OpenAPI 免登/鉴权）+ `AssetDetailResponseAssembler` + 新增 `QualityEvalQueryService` | 取资产最新 `PUBLISHED` 版本的测评，换算展示分与评级，按视角裁剪字段，见 3.2.4 |
+| OpenAPI 契约 | `common.yaml` 新增 `QualityEval` 等 5 个 schema；`assetservice.yaml` 5 个、`aihub-openapi.yaml` 2 个详情 Item schema 增加 `quality_eval` | 见 3.2.4-C/D |
+| 配置项 | `assetservice.quality-eval.*` | `endpoint`、`compensate-cron`、`batch-size`、`lookback-days`、`max-failures`、`retry-interval`、评级阈值 |
+
+**数据库增量（平台表）**：无。仅新增开关数据：
+
+```sql
+INSERT INTO t_ui_feature_switch (feature, feature_switch) VALUES ('skill_quality_eval_switch', FALSE);
+INSERT INTO t_ui_feature_switch (feature, feature_switch) VALUES ('skill_quality_eval_backfill_switch', FALSE);
+```
+
+> 插入语句字段以现网 `t_ui_feature_switch` 结构为准。
+
+#### 3.2.3 质量测评服务设计
+
+**A. 分层架构**
+
+| 层 | 组件 | 职责 |
+|---|---|---|
+| API 层 | FastAPI 路由 | HMAC 验签、参数校验、流控、错误码封装（提交测评、健康检查） |
+| 编排层 | TaskManager | 幂等校验与落库；任务级并发上限（默认 3）；任务超时（默认 90 分钟）；启动时 `RUNNING` 重置为 `PENDING` 重新入队并清理孤儿 Pod |
+| 内核层 | CaseGenerator | 读取 SKILL.md 与目录结构，LLM 生成正例/负例，结构校验 |
+| | StaticConformanceChecker | 静态规范检查与扣分 |
+| | TrialRunner | 全局 Pod 信号量（默认 20）；Kata Pod 创建、exec 下发、运行、轨迹回收、删除；环境类失败重试与剔除 |
+| | TrajectoryParser | 将 opencode 会话导出归一化为统一事件序列（消息、工具调用、命令、输出、token） |
+| | Scorers | 场景适配 / 运行效能确定性检查；规范正确 / 任务成效 LLM 裁判 |
+| | Aggregator | 读取安全分、维度聚合、总分、Lift、总结语、脱敏 |
+| 数据层 | PostgreSQL + OBS | 独占读写 `t_ai_item_eval_task`，只读 `t_ai_item_scan_task`；资产桶只读，轨迹前缀写入 |
+
+部署：CCE 常规 Pod，纯内网路由；本期单实例起步，横向扩展需增加行级抢占（`SELECT ... FOR UPDATE SKIP LOCKED`，扩展项）。测评服务的 ServiceAccount 仅授予目标 namespace 内 Pod 的 `create/get/list/delete` 与 `pods/exec` 权限。
+
+**B. 用例生成**
+
+- 输入：SKILL.md 全文（截断上限）、目录树、脚本文件名；
+- 输出：`evals` 结构（与 SkillEvaluator `evals.json` 兼容）：
+
+```json
+{
+  "cases": [
+    {"id": "p1", "type": "POSITIVE", "prompt": "...", "expected_output": "...",
+     "assertions": ["生成了 report.md", "调用了 scripts/convert.py"]},
+    {"id": "n1", "type": "NEGATIVE", "prompt": "..."}
+  ]
+}
+```
+
+- 正例要求覆盖 Skill 描述的不同功能点；负例为相近但不应触发该 Skill 的请求；
+- 用例与测评结果一起固化入 `report.cases`，保证同版本结果可复现、可审计（不对外返回）。
+
+**C. 落库 `report` JSONB 结构**
+
+```json
+{
+  "schema_version": "1.0",
+  "basic": {
+    "item_id": "item-123456",
+    "item_name": "demo-skill",
+    "item_version": "1.2.0",
+    "evaluated_at": "2026-12-06T08:00:00Z",
+    "evaluator_version": "1.0.0",
+    "agent": "opencode",
+    "agent_model": "deepseek-v3",
+    "judge_model": "qwen3-max",
+    "case_counts": {"positive": 4, "negative": 2},
+    "trial_counts": {"total": 10, "valid": 10, "dropped": 0}
+  },
+  "summary": {
+    "overall": 0.84,
+    "summary_text": "触发准确、任务完成度高，输出格式偶有偏差。",
+    "lift": {"value": 0.16, "ci_low": -0.05, "ci_high": 0.31, "low_sample": true}
+  },
+  "dimensions": [
+    {
+      "key": "SECURITY", "score": 0.87, "applicable": true,
+      "summary_text": "安全检测疑似风险 1 项（中危）。",
+      "items": [{"key": "security_score", "score": 0.87, "reason": "安全检测健康度 87 分，结论 SUSPECTED_RISK"}]
+    },
+    {
+      "key": "CONFORMANCE", "score": 0.76, "applicable": true, "summary_text": "...",
+      "items": [
+        {"key": "static_conformance", "score": 0.80, "reason": "description 未说明触发场景（-10）；..."},
+        {"key": "output_conformance", "score": 0.70, "reason": "4 个正例中 1 个输出格式不符合约定"}
+      ]
+    },
+    {"key": "DISCOVERABILITY", "score": 0.90, "applicable": true, "summary_text": "...", "items": []},
+    {"key": "EFFECTIVENESS", "score": 0.88, "applicable": true, "summary_text": "...", "items": []},
+    {"key": "EFFICIENCY", "score": 0.79, "applicable": true, "summary_text": "...", "items": []}
+  ],
+  "cases": [
+    {
+      "id": "p1", "type": "POSITIVE", "prompt": "...", "expected_output": "...",
+      "with_skill": {"passed": true, "judgments": [{"check": "goal_achieved", "result": true, "reason": "..."}],
+                     "evidence": ["...截断脱敏..."]},
+      "baseline": {"passed": false, "judgments": []}
+    }
+  ]
+}
+```
+
+约束：
+- 维度 `key` 为英文枚举，中文名称由前端映射（维度更名只改前端文案）；
+- `items[].reason`、`summary_text`、`evidence` 均为不可信文本：单条截断（`evidence` ≤ 2KB，`reason` ≤ 500 字），落库前脱敏（MaaS Key、常见密钥/令牌模式）；
+- `report` 中不含免责声明（前端渲染）。
+
+**D. 数据库设计（`t_ai_item_eval_task`）**
+
+```sql
+CREATE TABLE IF NOT EXISTS t_ai_item_eval_task (
+    id                     VARCHAR(64)  PRIMARY KEY,
+    trigger_source         VARCHAR(32)  NOT NULL
+        CHECK (trigger_source IN ('APPROVED', 'COMPENSATE', 'BACKFILL')),
+    item_type              VARCHAR(32)  NOT NULL DEFAULT 'skills',
+    item_id                VARCHAR(64)  NOT NULL,
+    item_name              VARCHAR(128) NOT NULL,
+    item_version           VARCHAR(64)  NOT NULL,
+    obs_region             VARCHAR(64)  NOT NULL,
+    obs_bucket             VARCHAR(128) NOT NULL,
+    obs_object_key         VARCHAR(512) NOT NULL,
+    status                 VARCHAR(16)  NOT NULL DEFAULT 'PENDING'
+        CHECK (status IN ('PENDING', 'RUNNING', 'SUCCESS', 'FAILED')),
+    evaluator_version      VARCHAR(32)  NOT NULL,
+    overall_score          NUMERIC(5,4) CHECK (overall_score BETWEEN 0 AND 1),
+    dimension_scores       JSONB,
+    lift                   NUMERIC(5,4),
+    report                 JSONB,
+    trajectory_obs_key     VARCHAR(512),
+    retry_count            INTEGER      NOT NULL DEFAULT 0,
+    error_message          TEXT,
+    started_at             TIMESTAMP(6) WITH TIME ZONE,
+    finished_at            TIMESTAMP(6) WITH TIME ZONE,
+    gmt_create             TIMESTAMP(6) WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    gmt_modified           TIMESTAMP(6) WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uk_eval_task_active_item_ver
+    ON t_ai_item_eval_task(item_id, item_version) WHERE status IN ('PENDING', 'RUNNING');
+CREATE INDEX IF NOT EXISTS idx_eval_task_item_version_create
+    ON t_ai_item_eval_task(item_id, item_version, gmt_create DESC);
+CREATE INDEX IF NOT EXISTS idx_eval_task_status_create
+    ON t_ai_item_eval_task(status, gmt_create);
+COMMENT ON TABLE t_ai_item_eval_task IS 'Skill 版本质量测评任务及结果（质量测评服务独占写，平台只读）';
+COMMENT ON COLUMN t_ai_item_eval_task.trigger_source IS '触发来源：APPROVED=审核通过，COMPENSATE=补偿调度（漏提交/失败重提），BACKFILL=存量回补';
+COMMENT ON COLUMN t_ai_item_eval_task.status IS '任务状态：PENDING=排队，RUNNING=执行中，SUCCESS=成功，FAILED=失败';
+COMMENT ON COLUMN t_ai_item_eval_task.evaluator_version IS '测评算法版本（算法、提示词、模型组合），用于追溯与升级重测判定';
+COMMENT ON COLUMN t_ai_item_eval_task.overall_score IS '总分原值 0-1（仅 SUCCESS 非空），展示时 ×5';
+COMMENT ON COLUMN t_ai_item_eval_task.dimension_scores IS '五维分原值 JSONB（仅 SUCCESS 非空），键为维度枚举，不适用为 null，供列表/BI 使用';
+COMMENT ON COLUMN t_ai_item_eval_task.lift IS 'Skill Lift 原值（任务成效差值，-1~1，仅 SUCCESS 非空）';
+COMMENT ON COLUMN t_ai_item_eval_task.report IS '结构化测评结果 JSONB（仅 SUCCESS 非空）';
+COMMENT ON COLUMN t_ai_item_eval_task.trajectory_obs_key IS '压缩轨迹 OBS 对象键（内部排查用，仅 SUCCESS 非空）';
+```
+
+**表写入归属**
+
+| 表 | 写入方 | 只读方 |
+|---|---|---|
+| `t_ai_item`、`t_ai_item_version` 等平台表 | 资产平台服务 | 无（测评服务不读） |
+| `t_ai_item_scan_task` | 安全检测服务 | 资产平台服务、**质量测评服务** |
+| `t_ai_item_eval_task` | **仅质量测评服务** | 资产平台服务 |
+
+**E. 数据模型关系**
+
+```mermaid
+erDiagram
+    t_ai_item ||--o{ t_ai_item_version : "item_id"
+    t_ai_item_version ||--o{ t_ai_item_eval_task : "(item_id, version) 逻辑关联"
+    t_ai_item_version ||--o{ t_ai_item_scan_task : "(item_id, version) 逻辑关联"
+
+    t_ai_item_version {
+        varchar item_id PK
+        varchar version PK
+        varchar status
+        varchar obs_path
+    }
+    t_ai_item_eval_task {
+        varchar id PK
+        varchar trigger_source
+        varchar item_id
+        varchar item_version
+        varchar status
+        varchar evaluator_version
+        numeric overall_score
+        jsonb dimension_scores
+        numeric lift
+        jsonb report
+        varchar trajectory_obs_key
+    }
+    t_ai_item_scan_task {
+        varchar id PK
+        varchar item_id
+        varchar item_version
+        varchar status
+        int security_score
+    }
+```
+
+#### 3.2.4 对外接口变更（OpenAPI 契约）
+
+本特性**不新增对外接口**，在下表 7 个既有详情接口的 `item` 对象中新增可选字段 `quality_eval`，保持原 URL 与向后兼容。契约以 `ai-gallery-assetservice`（`dev_lzy`）中 `assetservice/src/main/openapi/` 为准，公共 schema 放在 `common.yaml`，两份契约文件统一 `$ref`。
+
+**A. 变更接口清单**
+
+| # | 视角 | 方法 & URI | operationId | 契约文件 | `quality_eval` 挂载位置 | 返回内容 |
+|---|---|---|---|---|---|---|
+| D-1 | 发布者 | `GET /api/aigallery-web-user/global/rest/aigalleryservice/v1/item/{item-id}/owner/item-detail` | `getOwnerItemDetail` | `assetservice.yaml` | `OwnerQueryDetailItem.quality_eval` | 概览 + 子项 |
+| D-2 | 查看者（游客） | `GET /api/aigallery-web-guest/global/rest/aigalleryservice/v1/item/{item-id}/guest/item-detail` | `getGuestItemDetail` | `assetservice.yaml` | `GuestQueryDetailItem.quality_eval` | 概览 |
+| D-3 | 查看者（登录用户） | `GET /api/aigallery-web-user/global/rest/aigalleryservice/v1/item/{item-id}/item-detail` | `getUserItemDetail` | `assetservice.yaml` | `UserQueryDetailItem.quality_eval` | 概览；调用者为资产作者时 + 子项 |
+| D-4 | 运营审核 | `GET /api/aigallery-web-manager/global/rest/aigalleryservice/v1/item/{item-id}/audit/detail` | `getAuditItemDetail` | `assetservice.yaml` | `AuditQueryDetailItem.quality_eval` | 概览 + 子项 + 任务元数据 |
+| D-5 | 运营资产管理 | `GET /api/aigallery-web-manager/global/rest/aigalleryservice/v1/item/{item-id}/item/detail` | `getManagerItemDetail` | `assetservice.yaml` | `ManagerItemDetailItem.quality_eval` | 概览 + 子项 + 任务元数据 |
+| D-6 | 查看者（OpenAPI 免登） | `GET /api/aihub-openapi-guest/global/rest/aihubservice/v1/items/guest/{item_id}` | `getOpenApiGuestItemDetail` | `aihub-openapi.yaml` | `OpenApiGuestDetailItem.quality_eval` | 概览 |
+| D-7 | 查看者（OpenAPI 鉴权） | `GET /api/aihub-openapi-auth/global/rest/aihubservice/v1/items/user/{item_id}` | `getOpenApiUserItemDetail` | `aihub-openapi.yaml` | `OpenApiUserDetailItem.quality_eval` | 概览；调用者为资产作者时 + 子项 |
+
+说明：
+- **仅 `skills` 返回**：字段加 `JsonInclude.NON_NULL`（与 `mcp_config` 做法一致），非 `skills` 资产不出现该字段；`skills` 资产始终返回（至少含 `status`）；
+- **版本口径**：7 个接口统一取资产**最新 `PUBLISHED` 版本**的测评，与接口当前展示的是最新申请还是正式版无关（D-1、D-4 展示的可能是审核中版本），以 `quality_eval.version` 标明对应版本；
+- **OpenAPI 严格模式**：`OpenApiGuestDetailItem` / `OpenApiUserDetailItem` 为 `additionalProperties: false`，必须显式在 `properties` 中声明 `quality_eval`，否则契约校验失败；
+- `dev_lzy` 中不存在 OpenAPI 发布者详情接口（安全检测 api-spec 附录中的 `/items/me/{item_id}` 在当前代码中未找到），发布者视角仅 D-1；若后续新增，按「概览 + 子项」口径同步挂载；
+- 接口路径、鉴权、错误码均不变，无新增 IAM Action。
+
+**B. 各接口字段裁剪矩阵**
+
+| 字段 | D-2 / D-6 游客 | D-3 / D-7 登录用户 | D-3 / D-7 作者本人 | D-1 发布者 | D-4 / D-5 运营 |
+|---|---|---|---|---|---|
+| `status`、`version` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `evaluated_at`、`overall_score`、`rating`、`summary_text`、`lift` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `dimensions[]`：`key`、`applicable`、`score`、`rating`、`summary_text` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `dimensions[].items[]` | ❌ | ❌ | ✅ | ✅ | ✅ |
+| `task_id`、`evaluator_version`、`agent_model`、`judge_model` | ❌ | ❌ | ❌ | ❌ | ✅ |
+| 测评用例与判定（`report.cases`） | ❌ | ❌ | ❌ | ❌ | ❌（仅库内留存） |
+
+- 不返回的字段**直接不序列化**（`NON_NULL`），而非返回空数组；
+- `status ≠ SUCCESS` 时仅返回 `status`、`version`（运营额外返回 `task_id`，便于排查）。
+
+**C. 新增公共 schema（`common.yaml`）**
+
+```yaml
+components:
+  schemas:
+    QualityEval:
+      type: object
+      required: [status]
+      description: 'Skill 质量测评结果，取资产最新已发布版本；仅skills资产返回。'
+      properties:
+        status:
+          type: string
+          enum: [NOT_EVALUATED, EVALUATING, SUCCESS, FAILED]
+          description: 'NOT_EVALUATED=未测评，EVALUATING=测评中，SUCCESS=已完成，FAILED=测评失败（前端展示暂无测评）。'
+        version:
+          type: string
+          nullable: true
+          description: '测评对应的版本号；资产无已发布版本时为null。'
+        evaluated_at:
+          type: string
+          format: date-time
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)'
+        overall_score:
+          type: number
+          minimum: 0
+          maximum: 5
+          description: '综合评分，0-5，保留1位小数；可用维度等权平均。'
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)'
+        rating:
+          $ref: '#/components/schemas/QualityEvalRating'
+        summary_text:
+          type: string
+          maxLength: 120
+          description: 'AI生成的整体总结语，纯文本。'
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)'
+        lift:
+          $ref: '#/components/schemas/QualityEvalLift'
+        dimensions:
+          type: array
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/QualityEvalDimension'
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)'
+        task_id:
+          type: string
+          description: '测评任务ID，仅运营接口返回。'
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)'
+        evaluator_version:
+          type: string
+          description: '测评算法版本，仅运营接口返回。'
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)'
+        agent_model:
+          type: string
+          description: '被测模型，仅运营接口返回。'
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)'
+        judge_model:
+          type: string
+          description: '裁判模型，仅运营接口返回。'
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)'
+    QualityEvalRating:
+      type: string
+      enum: [EXCELLENT, GOOD, PASS, NEEDS_IMPROVEMENT]
+      description: '评级：总分 优秀/良好/合格/待改进；维度 优秀/良好/一般/待改进。中文由前端映射。'
+    QualityEvalLift:
+      type: object
+      required: [value, low_sample]
+      description: 'Skill Lift：装载Skill相对不装载的任务成效差值，不计入总分。'
+      properties:
+        value:
+          type: number
+          minimum: -5
+          maximum: 5
+          description: '差值，按5分制换算，保留1位小数，可为负。'
+        low_sample:
+          type: boolean
+          description: '样本不足，前端提示仅供参考。'
+    QualityEvalDimension:
+      type: object
+      required: [key, applicable]
+      properties:
+        key:
+          type: string
+          enum: [SECURITY, CONFORMANCE, DISCOVERABILITY, EFFECTIVENESS, EFFICIENCY]
+          description: 'SECURITY=安全可信，CONFORMANCE=规范正确，DISCOVERABILITY=场景适配，EFFECTIVENESS=任务成效，EFFICIENCY=运行效能；中文由前端映射。'
+        applicable:
+          type: boolean
+          description: '是否适用；false时score与rating为null（如安全可信未检测）。'
+        score:
+          type: number
+          nullable: true
+          minimum: 0
+          maximum: 5
+        rating:
+          allOf:
+            - $ref: '#/components/schemas/QualityEvalRating'
+          nullable: true
+        summary_text:
+          type: string
+          maxLength: 120
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)'
+        items:
+          type: array
+          description: '维度子项，仅资产作者与运营可见。'
+          items:
+            $ref: '#/components/schemas/QualityEvalDimensionItem'
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)'
+    QualityEvalDimensionItem:
+      type: object
+      required: [key, score]
+      properties:
+        key:
+          type: string
+          description: '子项标识，如 activation、negative_no_trigger、static_conformance、goal_achieved、effective_call_ratio。'
+        score:
+          type: number
+          nullable: true
+          minimum: 0
+          maximum: 5
+        reason:
+          type: string
+          maxLength: 500
+          description: '判定理由，纯文本。'
+```
+
+**D. 各详情 Item schema 增量（示例：`assetservice.yaml`）**
+
+```yaml
+    OwnerQueryDetailItem:          # 同样加到 GuestQueryDetailItem / UserQueryDetailItem /
+      properties:                  # AuditQueryDetailItem / ManagerItemDetailItem
+        # ...既有字段不变
+        quality_eval:
+          description: 'Skill质量测评（资产最新已发布版本）；非skills资产不返回。'
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)'
+          allOf:
+            - $ref: 'common.yaml#/components/schemas/QualityEval'
+```
+
+`aihub-openapi.yaml` 中 `OpenApiGuestDetailItem`、`OpenApiUserDetailItem` 以相同方式在 `properties` 中声明（不加入 `required`）。各接口 `description` 追加一句：「skills 返回 quality_eval，取最新已发布版本的质量测评，按调用者身份裁剪子项。」
+
+**E. 响应示例**
+
+D-2 游客详情（`status = SUCCESS`）：
+
+```json
+{
+  "error_code": "0",
+  "data": {
+    "item": {
+      "item_basic": {"...": "既有字段"},
+      "quality_eval": {
+        "status": "SUCCESS",
+        "version": "1.2.0",
+        "evaluated_at": "2026-12-06T08:00:00Z",
+        "overall_score": 4.2,
+        "rating": "EXCELLENT",
+        "summary_text": "触发准确、任务完成度高，输出格式偶有偏差。",
+        "lift": {"value": 0.8, "low_sample": true},
+        "dimensions": [
+          {"key": "SECURITY", "applicable": true, "score": 4.4, "rating": "GOOD", "summary_text": "安全检测疑似风险 1 项（中危）。"},
+          {"key": "CONFORMANCE", "applicable": true, "score": 3.8, "rating": "GOOD", "summary_text": "..."},
+          {"key": "DISCOVERABILITY", "applicable": true, "score": 4.5, "rating": "EXCELLENT", "summary_text": "..."},
+          {"key": "EFFECTIVENESS", "applicable": true, "score": 4.4, "rating": "GOOD", "summary_text": "..."},
+          {"key": "EFFICIENCY", "applicable": true, "score": 4.0, "rating": "GOOD", "summary_text": "..."}
+        ]
+      }
+    }
+  }
+}
+```
+
+D-1 发布者详情：在上例基础上，每个 `dimensions[]` 多 `items`：
+
+```json
+{"key": "DISCOVERABILITY", "applicable": true, "score": 4.5, "rating": "EXCELLENT", "summary_text": "...",
+ "items": [
+   {"key": "activation", "score": 5.0, "reason": "4 个正例均正确激活 Skill"},
+   {"key": "negative_no_trigger", "score": 5.0, "reason": "2 个负例均未误触发"},
+   {"key": "workflow_order", "score": 3.8, "reason": "1 个正例跳过了 SKILL.md 要求的校验步骤"}
+ ]}
+```
+
+D-4 / D-5 运营详情：在 D-1 基础上多 `task_id`、`evaluator_version`、`agent_model`、`judge_model`。
+
+非 `SUCCESS` 示例（D-2）：
+
+```json
+"quality_eval": {"status": "EVALUATING", "version": "1.2.0"}
+```
+
+无已发布版本（D-1 首次发布审核中）：
+
+```json
+"quality_eval": {"status": "NOT_EVALUATED", "version": null}
+```
+
+**F. 平台实现落点**
+
+| 接口 | 执行器方法（`AssetDetailQueryExecutor`） | 组装 |
+|---|---|---|
+| D-1 | `owner` / `ownerAllTypes` | `AssetDetailResponseAssembler`，视角 = OWNER |
+| D-2 | `guest` | 视角 = PUBLIC |
+| D-3 | `user` | 视角 = PUBLIC；调用者是资产作者时 = OWNER |
+| D-4 | `auditDetail` | 视角 = OPERATOR |
+| D-5 | 运营资产详情执行器 | 视角 = OPERATOR |
+| D-6 / D-7 | OpenAPI 详情执行器（`OpenApiGuestItemDetailResult` / 用户详情） | 同 D-2 / D-3 |
+
+- 新增 `QualityEvalQueryService.latestPublished(itemId, viewer)`：① 查 `t_ai_item_version` 中该资产最新 `PUBLISHED` 版本；② 查该版本最新 `SUCCESS` 任务，无则查最新任务推导状态（见 3.1.2）；③ 原值 ×5 取 1 位小数、按阈值算评级；④ 按视角裁剪；7 个接口共用；
+- 仅 `item_type = skills` 调用，其他类型字段为 `null` 不序列化；
+- 读取失败（测评表异常）不影响详情主体：记录告警，`quality_eval` 降级为 `{"status": "NOT_EVALUATED"}`。
+
+### 3.3 内部机机接口
+
+| # | 方向 | 接口 | 摘要 |
+|---|---|---|---|
+| 1 | 平台 → 测评服务 | `POST /internal/v1/evals` | 提交测评，返回 `202` / `409` |
+| 2 | 运维/平台 → 测评服务 | `GET /health` | 服务、K8s API、MaaS 连通性健康检查 |
+
+**`POST /internal/v1/evals`**
+
+请求：
+
+```json
+{
+  "trigger_source": "APPROVED",
+  "item_type": "skills",
+  "item_id": "item-123456",
+  "item_name": "demo-skill",
+  "item_version": "1.2.0",
+  "obs_region": "cn-north-4",
+  "obs_bucket": "aihub-asset-repo",
+  "obs_object_key": "skills/item-123456/1.2.0.zip"
+}
+```
+
+| 响应 | 场景 | Body |
+|---|---|---|
+| `202` | 新建任务，或幂等返回既有 `PENDING/RUNNING/SUCCESS` 任务 | `{"id": "uuid", "status": "PENDING"}` |
+| `400` | 参数非法（`item_type` 非 `skills`、缺 OBS 定位等） | 错误码 |
+| `401` | 验签失败 | 错误码 |
+| `409` | 该版本 `FAILED` 累计已达上限 | 错误码 |
+| `429` | 流控 | 错误码 |
+
+认证：复用安全检测 3.3.1 HMAC-SHA256 规范，`X-AIHub-Caller = aihub-assetservice`，使用平台→测评服务独立密钥。测评服务无回调，因此不需要反向密钥。
+
+---
+
+## 4 性能设计
+
+| 项 | 设计 |
+|---|---|
+| 提交路径 | `afterCommit` 独立线程池异步提交，不影响审核接口时延；测评服务接收仅落库入队，毫秒级返回 |
+| 两级并发 | 任务级并发 3 × 全局 Kata Pod 上限 20（均可配置）；单任务 10 个 trial 并行，受全局信号量约束 |
+| 单任务耗时 | 目标 10–20 分钟；trial 超时 10 分钟，任务超时 90 分钟 |
+| 存量补测 | 补偿调度每 10 分钟最多提交 5 个（约 720 个/天），实际吞吐受任务并发 3 约束；超出在测评服务排队 |
+| 详情查询 | 每次详情查询增加 2 次按索引的单行查询（最新已发布版本 + 该版本最新测评任务），无跨服务调用 |
+| 存储 | `report` 单条约几十 KB；原始轨迹不入库，压缩后存 OBS |
+| 模型调用量 | 每任务约：用例生成 1 次 + 10 个 trial 的 agent 多轮调用 + 裁判约 20 次 + 总结语 1 次 |
+
+---
+
+## 5 可靠可用设计
+
+### 5.1 开关
+
+| 开关 | 控制 | 关闭时行为 |
+|---|---|---|
+| `skill_quality_eval_switch`（总开关） | 审核通过自动提交；补偿调度全部逻辑 | 不提交新任务；测评服务中已排队/执行中的任务继续完成；详情照常展示已有结果 |
+| `skill_quality_eval_backfill_switch`（存量开关） | 补偿调度的存量回补（优先级 3） | 仅停止存量回补，新版本照常 |
+
+- 详情展示不受开关控制；
+- 测评服务侧紧急止血：任务并发配置调为 0（只排队不执行），或缩容服务；
+- 上线节奏：先开总开关观察新版本；低峰时段（夜间）开启存量开关全量补测。
+
+### 5.2 重试与降级
+
+| 故障 | 处理 |
+|---|---|
+| 审核通过后提交失败 | 仅告警，不重试；补偿调度（漏提交，近 7 天）兜底 |
+| 存量版本缺 ZIP | 补偿调度调用 `SkillArchiveWriter` 补打包；失败告警跳过，下轮再试 |
+| 单 trial 环境类失败 | 重试 1 次，仍失败剔除，不计 0 分 |
+| 有效正例 trial < 50% | 任务按失败处理（进入任务级重试） |
+| 拉包、解包、用例生成、轨迹上传失败 | 任务内重试 1 次（从头执行），仍失败 `FAILED` |
+| 任务 `FAILED` | 补偿调度在 1 小时后重提，累计 3 次后告警不再重提 |
+| 任务超时（90 分钟） | 按失败处理，强制清理该任务所有 Pod |
+| 测评服务重启 | `RUNNING` 任务重置为 `PENDING` 重新入队；按 label 清理孤儿 Pod |
+| MaaS 限流/不可用 | trial 按环境类失败重试；整体失败由失败重提兜底 |
+| 安全检测结果缺失 | 安全可信记为不适用，不影响其他维度 |
+
+### 5.3 流控
+
+| 接口 | 限制 | 备注 |
+|---|---|---|
+| `POST /internal/v1/evals` | 按调用方 5 TPS（可配置） | 审核通过低频 + 补偿调度串行提交 |
+| 并发执行 | 任务 3 / Pod 20 | 超出排队 |
+| 详情接口 | 沿用网关既有限流 | — |
+
+### 5.4 监控指标
+
+| 指标 | 统计方式 |
+|---|---|
+| 测评任务数 / 成功率 | `t_ai_item_eval_task` 按 `trigger_source`、`status` 聚合 |
+| 测评时长 P95 / 最大 | `finished_at − started_at`；排队时长 `started_at − gmt_create` |
+| 队列积压 | `PENDING` 存量与最长等待时长 |
+| trial 剔除率 | `report.basic.trial_counts.dropped / total` |
+| Kata Pod 创建失败率 / 孤儿 Pod 数 | 测评服务日志与 K8s 事件 |
+| MaaS 调用失败率 / token 用量 | 测评服务调用日志 |
+| 存量补测进度 | 已有任务的「资产最新已发布版本」数 ÷ `skills` 资产总数 |
+| 分数分布 | `overall_score`、`dimension_scores` 各维度分布（用于校准评级阈值） |
+
+### 5.5 告警清单
+
+| 告警 | 级别 | 触发 | 自动清除 |
+|---|---|---|---|
+| 测评服务不可用 | 重要 | 健康检查连续失败 N 次 | 是 |
+| 版本失败达上限 | 一般 | 补偿调度收到 `409` | 否 |
+| 测评失败率突增 | 重要 | 滑动窗口 `FAILED` 占比超阈值 | 是 |
+| 队列积压 | 一般 | `PENDING` 超阈值且持续 | 是 |
+| 孤儿 Pod 堆积 | 重要 | 带测评 label 且超时未删除的 Pod 数超阈值 | 是 |
+| 补打包失败 | 一般 | 补偿调度补打包异常 | 是 |
+| 验签失败突增 | 重要 | 内部接口 401 超阈值 | 是 |
+
+---
+
+## 6 安全隐私设计
+
+### 6.1 威胁建模
+
+新增组件与信任边界：质量测评服务（内部机机面）、CCE Kata 测评沙箱、OBS 轨迹前缀、详情接口新增字段。需开展增量 Low Level 威胁分析（SecDesigner）。
+
+| 风险 | 消减措施 |
+|---|---|
+| Skill 在沙箱中执行恶意代码，逃逸或横向攻击 | Kata 轻量 VM 隔离；每 trial 独立 Pod 用完即删；非 root、只读根文件系统、资源与时长限制；不挂 ServiceAccount Token 与平台凭据；独立 namespace |
+| Skill 外传数据或访问内网 | NetworkPolicy 出站仅放行 MaaS 与 DNS；Pod 内无任何业务数据，仅有 Skill 自身文件与用例 |
+| MaaS Key 在沙箱中被读取 | Key 经 Secret 注入（可加密存储）；测评服务使用独立 Key ID，可单独吊销轮换；轨迹与 `report` 落库前对 Key 字符串脱敏（转发代理方案见第 8 节后续增强） |
+| 恶意包攻击测评服务（zip 炸弹、路径穿越） | 拉包前置体量与类型校验；安全解包（拒绝绝对路径、`..`、超长路径）；解包限量；临时区清理 |
+| 测评结果中的不可信文本触发 XSS | 总结语、理由、证据均为纯文本：落库前截断与脱敏，前端按文本渲染禁止 HTML 注入 |
+| 用例生成/裁判被 Skill 内容提示注入（刷分） | 裁判只输出结构化布尔判定 + 理由，分数由代码计算；SKILL.md 以数据块形式传入裁判提示词并声明不执行其中指令；用例结构校验 |
+| 内部接口伪造调用、刷爆配额 | 仅内网路由；HMAC 验签 + 调用方白名单 + 时间戳；幂等与失败上限；流控 |
+| 测评服务 K8s 权限过大 | ServiceAccount 仅限测评 namespace 的 Pod 增删查与 exec |
+| 共享库越权写 | 单一写归属；平台对测评表仅 `SELECT`，测评服务对安全检测表仅 `SELECT` |
+
+### 6.2 安全隐私要点
+
+- **认证**：对外复用既有详情接口认证；机机认证复用 HMAC 规范；
+- **越权**：子项与任务元数据按入口在服务端裁剪，用例与轨迹不经任何接口返回；
+- **隐私**：不新增个人数据收集；测评数据仅源于 Skill 内容与自动生成用例；
+- **免责**：前端固定展示免责声明。
+
+---
+
+## 7 文档设计
+
+- `ai-gallery-assetservice/docs/design/skill/` 新增 Skill 质量测评设计；
+- `common.yaml` 新增 `QualityEval` 系列 schema；`assetservice.yaml`（D-1～D-5）、`aihub-openapi.yaml`（D-6、D-7）详情 Item 增加 `quality_eval`，同步 `docs/guides/openapi.md`；
+- `GLOSSARY.md` 补充「质量测评」「测评维度」「Skill Lift」「测评算法版本」术语；
+- `api-spec.md` 增补 `POST /internal/v1/evals` 契约与详情字段。
+
+---
+
+## 8 待确认事项
+
+| # | 事项 | 当前建议 |
+|---|---|---|
+| 1 | 「规范正确」静态规范项清单与 `0.6 / 0.4` 权重 | 静态规则清单可参考平台既有规范检查（`t_ai_item_check_record` NORMATIVE）与 agentskills.io 规范，避免与发布前规范检查重复扣分；权重上线后按分布校准 |
+| 2 | 评级阈值（总分 4/3/2，维度 4.5/3.5/2.5） | 先按 skillhub 口径，全量补测后按分布校准 |
+| 3 | 被测模型与裁判模型具体选型 | 二者不同模型；与 MaaS 侧确认可用模型与配额 |
+| 4 | 存量全量补测期间与 skillaudit L2 共用 MaaS 配额的挤占 | 低峰时段开启存量开关；监控 L2 时延与失败率，必要时调低任务并发 |
+| 5 | CCE Kata 节点池规格与容量、测评 namespace、NetworkPolicy 中 MaaS 出站地址 | 运维侧准备 |
+| 6 | opencode 镜像内置工具集（Python/Node 等运行时）与版本 | 覆盖主流 Skill 脚本语言；镜像版本纳入 `evaluator_version` |
+| 7 | 测评服务微服务编码与错误码号段 | 按 AIHUB 错误码登记流程申请 |
+| 8 | 后续增强 | LLM 转发代理（Key 不进沙箱）、按版本查询测评、运营手动重测、作者自带用例、`k>1` 一致性评估 |
+
+---
+
+## 附录 A 关键决策记录
+
+| 编号 | 主题 | 结论 |
+|---|---|---|
+| E1 | 测评深度 | 运行时实跑测评（参考 SkillEvaluator Tier 3），精简规模：4 正例 + 2 负例，`k=1` |
+| E2 | agent 与模型 | opencode；被测模型与裁判模型均走现有 MaaS，分别配置；不对外宣称测试所用 agent |
+| E3 | 沙箱 | CCE + Kata，每 trial 一个 Pod；出站仅放行 MaaS；非 root、只读根文件系统、资源与时长限制、用完即删 |
+| E4 | 用例来源 | 全自动 LLM 生成，随结果按版本固化 |
+| E5 | 基线与 Lift | 跑基线组（仅正例）；Lift = 任务成效差值，单独展示，不计入总分 |
+| E6 | 触发 | 审核通过 `afterCommit` 异步提交，失败仅告警；平台补偿调度兜底；无完成回调，平台读库 |
+| E7 | 存量 | 补测每个资产最新已发布版本；补偿调度每 10 分钟最多 5 个，新版本优先，存量按 `gmt_modified DESC` |
+| E8 | 数据归属 | 平台表零变更；`t_ai_item_eval_task` 测评服务独占写、平台只读 |
+| E9 | 失败处理 | 任务内重试 1 次；补偿调度 1 小时后重提，累计 3 次止；环境类 trial 失败重试 1 次后剔除，有效正例 < 50% 任务失败 |
+| E10 | 分值刻度 | 落库 0–1 原值；展示 0–5 保留 1 位小数，评级中文由前端映射 |
+| E11 | 维度命名 | 安全可信、规范正确、场景适配、任务成效、运行效能；库内与接口使用英文枚举 key |
+| E12 | 拉包 | 复用发布时生成的版本 ZIP；缺 ZIP 的存量由平台补打包 |
+| E13 | 任务模型 | `PENDING → RUNNING → SUCCESS/FAILED`；按 `(item_id, item_version)` 幂等 + 部分唯一索引；记录 `evaluator_version`，预留升级重测 |
+| E14 | 并发 | 任务级 3 + 全局 Pod 20；trial 10 分钟、任务 90 分钟超时；MaaS 与 skillaudit 共用配额 |
+| E15 | 结果存储 | 汇总、维度子项、用例与判定存 `report` JSONB；原始轨迹压缩存 OBS 内部前缀 |
+| E16 | 展示版本 | 本期所有入口只返回资产最新已发布版本的测评；库内保留全部历史版本 |
+| E17 | MaaS 凭据 | Key 注入沙箱（可加密），独立 Key ID；转发代理列为后续增强 |
+| E18 | 开关 | 总开关 + 存量开关（平台侧）；展示不受开关控制 |
+| E19 | 可见范围 | 使用者/游客：总分与维度分；作者：+ 子项；运营：+ 任务元数据；用例不经任何接口返回；免责声明前端渲染 |
+| E20 | 实现方式 | 不直接依赖 SkillEvaluator，参考其及其他开源项目自研精简内核 |
+| E21 | 总分 | 参考 skillhub，可用维度等权平均 |
+| E22 | 安全可信 | 直接读 `t_ai_item_scan_task` 最新 `SUCCESS` 记录的 `security_score / 100`；无结果为不适用 |
+| E23 | 规范正确 | 以规范性为主：静态规范检查（0.6）+ LLM 输出规范判定（0.4） |
