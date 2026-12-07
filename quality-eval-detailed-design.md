@@ -27,13 +27,15 @@
 
 另设辅助指标 **Skill Lift**（装 Skill 与不装 Skill 的任务成效差值），仅 `FULL` 模式产出，单独展示，不计入总分。
 
+**评测结果公开范围**：发布者在设置资产可见可用性时，为 Skill 资产选择测评结果的公开范围 `eval_visibility`：`ALL_USERS`（所有用户可见）或 `OWNER_ONLY`（仅自己可见，默认）。它只控制展示，不影响测评的触发与执行，见 3.1.10。
+
 ### 1.2 需求描述（5W2H）
 
 | 维度 | 内容 |
 |---|---|
 | **What** | 新建 `aihub-skilleval` 服务，对审核通过的 Skill 版本执行一次质量测评（静态测评 + 动态测评，第一期可仅静态），按版本生成结构化测评结果落库；资产详情接口返回最新已发布版本的测评结果，前端在详情页新增「质量测评」Tab 展示 |
 | **Why** | 安全检测回答「能不能上架」，质量测评回答「好不好用」：帮助使用者挑选 Skill，帮助作者定位改进方向 |
-| **Who** | 资产使用者/游客（查看总分与维度分）、资产作者（额外查看维度子项）、运营（同作者 + 任务元数据）、质量测评服务（执行方）、资产平台服务（触发与展示方） |
+| **Who** | 资产使用者/游客（资产作者公开测评时查看总分与维度分）、资产作者（始终可查看，额外查看维度子项，设置公开范围）、运营（不受公开范围限制，同作者 + 任务元数据）、质量测评服务（执行方）、资产平台服务（触发与展示方） |
 | **When** | 运营审核通过后异步触发；补偿调度兜底漏提交与失败重提；上线时对存量 Skill 的最新已发布版本一次性补测 |
 | **Where** | 触发在资产平台审核流程与补偿调度；静态测评在质量测评服务进程内执行，动态测评在 CCE Kata 安全容器中执行；展示在资产详情页；交付局点：中国站 |
 | **How** | 静态测评（结构规则 + 1 次 LLM rubric）→［`FULL` 模式］LLM 生成用例 → 每个 trial 一个 Kata Pod 运行 opencode（装 Skill / 基线两组）→ 轨迹解析 → 确定性检查 + LLM 裁判 →  维度聚合（静态与动态加权，安全可信读 skillaudit 结果）→ 落库 |
@@ -70,7 +72,7 @@
 | 共享数据库 | 与安全检测一致，平台、安全检测服务、质量测评服务共用同一 PostgreSQL 实例 |
 | 写走接口、读走库 | 平台提交测评走内部 HMAC 接口；平台读测评结果、测评服务读安全检测结果均直接只读库 |
 | 单一写归属 | `t_ai_item_eval_task` 仅由测评服务写入；平台对其仅 `SELECT`；测评服务对 `t_ai_item_scan_task` 仅 `SELECT`；测评服务不读平台业务表 |
-| 平台表零变更 | 不在 `t_ai_item_version` 加任何测评字段；「是否已测」「测评状态」全部以测评表为准 |
+| 平台表最小变更 | 不在 `t_ai_item_version` 加任何测评字段，「是否已测」「测评状态」全部以测评表为准；仅在 `t_ai_item` / `t_ai_item_apply` 新增展示配置列 `eval_visibility`（评测结果公开范围） |
 | 结果不反向影响平台 | 测评无回调、不推进任何平台状态，因此无需对账 |
 | 机机接口极简 | 业务接口仅 1 个：提交测评；另有健康检查 |
 
@@ -141,7 +143,7 @@ sequenceDiagram
 | 方 | 负责 | 不负责 |
 |---|---|---|
 | **前端** | 详情页新增「质量测评」Tab：总分与评级、五维雷达图、维度卡片、Lift；作者/运营展开维度子项；固定渲染免责声明；状态文案 | 不计算分数与评级；不直连测评服务 |
-| **资产平台服务** | 审核通过 `afterCommit` 提交测评；补偿调度（漏提交、失败重提、存量回补、缺 ZIP 补打包）；特性开关；详情接口读测评表、换算 0–5 分与评级、按入口裁剪字段 | 不写测评表；不参与测评执行；不依据测评结果改变任何状态 |
+| **资产平台服务** | 审核通过 `afterCommit` 提交测评；补偿调度（漏提交、失败重提、存量回补、缺 ZIP 补打包）；特性开关；评测结果公开范围的发布、修改（即时生效）与审核通过同步；详情接口读测评表、换算 0–5 分与评级、按公开范围与调用者身份裁剪字段 | 不写测评表；不参与测评执行；不依据测评结果改变任何状态 |
 | **质量测评服务** | 接收任务与幂等校验；排队与两级并发控制；拉包解包；静态测评（结构规则 + LLM rubric）；［`FULL`］用例生成、Kata Pod 调度与 trial 执行；轨迹解析与计分；读取安全检测结果；聚合落库；轨迹上传 OBS；脱敏 | 不读平台业务表；不回调平台；不对外暴露任何面 |
 
 ### 2.5 技术选型
@@ -184,7 +186,8 @@ sequenceDiagram
 | 审核通过触发测评 | 运营 / 平台 / 测评服务 | 事务提交后异步提交，失败仅告警，由补偿调度兜底 |
 | 补偿调度 | 平台 / 测评服务 | 补交漏提交的新版本；按条件重提失败任务；存量开关开启时回补每个资产最新已发布版本 |
 | 执行测评 | 测评服务 | 生成用例、Kata 沙箱运行、计分落库 |
-| 查看测评结果 | 使用者 / 作者 / 运营 | 详情接口返回最新已发布版本测评，按角色裁剪 |
+| 查看测评结果 | 使用者 / 作者 / 运营 | 详情接口返回最新已发布版本测评，按公开范围与角色裁剪 |
+| 设置评测结果公开范围 | 作者 / 平台 | 发布或修改时设置 `ALL_USERS` / `OWNER_ONLY`；已上架资产仅改可见配置时即时生效，不走审核 |
 
 #### 3.1.2 状态模型
 
@@ -484,6 +487,49 @@ sequenceDiagram
 | ≥ 2.0 / ≥ 2.5 | 合格 | 一般（≥ 2.5） |
 | 其余 | 待改进 | 待改进 |
 
+#### 3.1.10 评测结果公开范围
+
+**模型**
+
+| 项 | 设计 |
+|---|---|
+| 字段 | `eval_visibility`：`ALL_USERS`（所有用户可见）/ `OWNER_ONLY`（仅自己可见） |
+| 粒度 | 资产级，对资产**最新已发布版本**的测评生效；`t_ai_item` 存生效值，`t_ai_item_apply` 存申请值，与 `visibility`、`pre_application` 并列 |
+| 默认值 | `OWNER_ONLY`（含存量资产）；上线后由作者主动开放，需批量代设时由运营执行 SQL，不提供管理台功能 |
+| 「自己」的口径 | 资产所属 vendor：调用者 `domain_id` 对应的 `vendor.id` = `t_ai_item.vendor_id`，与现有作者判定一致 |
+| 适用类型 | 仅 `skills`；其他类型传入时忽略，不报错、不返回 |
+| 与其他配置的关系 | 与 `visibility`、`pricing_type` **相互独立**，不联动、不强制。`private` + `ALL_USERS` 合法：资产对外不可见，非 vendor 用户本就访问不到详情，评测范围自然不生效；`private → public` 时无需同步修改评测范围 |
+| 与测评执行的关系 | 无关。`OWNER_ONLY` 与 `private` 资产照常测评；公开范围仅为详情接口的展示过滤，测评服务与测评表不感知 |
+
+**写入流程**
+
+```mermaid
+flowchart TD
+    Req["发布 PublishItemRequest / 修改 UpdateItemRequest<br/>item_visibility.eval_visibility（可选）"] --> Type{"item_type = skills"}
+    Type -->|否| Ignore["忽略该字段"]
+    Type -->|是| Given{"请求中传值"}
+    Given -->|否| Keep["沿用申请当前值；申请无值取默认 OWNER_ONLY"]
+    Given -->|是| Path{"资产 ONSHELF 且最新申请 APPROVED<br/>且本次仅修改可见配置"}
+    Path -->|是| Immediate["即时生效：同时更新 t_ai_item_apply 与 t_ai_item<br/>（复用 applyPublishedImmediateChanges，不走审核）"]
+    Path -->|否| Draft["写入申请草稿 t_ai_item_apply.eval_visibility"]
+    Draft --> Audit["审核通过：applyApprovedApplication 同一事务同步到 t_ai_item"]
+```
+
+- 创建草稿接口不接受该字段，发布时设置；
+- 与现有 `visibility` 一致，修改不写 `t_operation_record`，追溯依赖 `gmt_modified` 与修改接口已接入的 CTS 日志；
+- 运营无代改入口：作者接口按现有归属鉴权，非本 vendor 调用返回 403。
+
+**读取规则（详情接口 `quality_eval`）**
+
+| 调用者 | `ALL_USERS` | `OWNER_ONLY` |
+|---|---|---|
+| 游客 / 非作者登录用户（D-2、D-3、D-6、D-7） | 返回概览 | **不返回 `quality_eval` 字段**，前端不渲染 Tab |
+| 作者本人（任意入口：D-1，或经 D-3 / D-7 访问自己的资产） | 概览 + 子项 | 概览 + 子项 |
+| 运营（D-4、D-5） | 概览 + 子项 + 任务元数据 | 同左（不受公开范围限制） |
+
+- 判定以**正式表生效值** `t_ai_item.eval_visibility` 为准，不看审核中申请的值；
+- 非作者无权查看时不返回任何「未公开」提示，避免暴露该资产存在测评。
+
 ### 3.2 子系统/模块设计
 
 #### 3.2.1 前端设计
@@ -497,7 +543,10 @@ sequenceDiagram
 | 子项分组 | 作者与运营展开维度时，子项按 `source` 分为「静态检查」「运行测评」两组 |
 | 安全可信 | 不适用时显示「未检测」 |
 | 免责声明 | 前端固定文案：「本测评由 AI 自动化生成，结果仅供参考，华为云不对其准确性、完整性作任何担保或承诺」 |
-| 运营端 | 审核详情页同样展示该 Tab，额外显示任务 ID、测评算法版本、模型配置 |
+| 公开范围设置 | 发布页与资产设置页「可见可用性」区块新增「评测结果公开范围」单选：所有用户可见 / 仅自己可见（默认）；仅 `skills` 展示；与资产可见范围互不联动 |
+| 作者 Tab 角标与快捷切换 | 作者查看测评 Tab 时，`OWNER_ONLY` 显示「仅自己可见」角标，`ALL_USERS` 显示「所有用户可见」；旁置切换开关，调用修改接口 `item_visibility.eval_visibility` 即时生效；角标以正式生效值为准，最新申请值与生效值不同时提示「发布后生效」 |
+| 非作者 | 详情响应无 `quality_eval` 时不渲染 Tab |
+| 运营端 | 审核详情页同样展示该 Tab，额外显示任务 ID、测评算法版本、模型配置；不展示公开范围设置 |
 | 安全渲染 | 总结语、子项理由一律按纯文本渲染，禁止 `v-html` / `dangerouslySetInnerHTML` |
 
 #### 3.2.2 资产平台服务设计
@@ -507,17 +556,25 @@ sequenceDiagram
 | 功能 | 落点 | 说明 |
 |---|---|---|
 | 特性开关 | `t_ui_feature_switch`：`skill_quality_eval_switch`、`skill_quality_eval_backfill_switch` | 缺失或 NULL 按关闭；见 5.1 |
+| 评测结果公开范围 | `PublishAssetExecutor`、`UpdateAssetExecutor`（`hasVisibilityChanges` / `updateImmediateVisibility` / `updateFormalVisibility` 纳入 `eval_visibility`）、`AuditAssetExecutor.applyApprovedApplication`（审核通过同步）及对应 mapper | 见 3.1.10 |
 | 测评客户端 | `common` 新增 `SkillEvalClient` | 复用 `RemoteClientFactory` + HMAC 签名，封装提交测评 |
 | 审核触发 | `AuditAssetExecutor` 改造 | 审核通过 `afterCommit` 异步提交，见 3.1.3 |
 | 补偿调度 | 新增 `QualityEvalCompensateScheduler` + `CompensateQualityEvalExecutor` | 见 3.1.4；复用 `SkillArchiveWriter` 补打包 |
 | 测评结果查询 | 新增 `QualityEvalQueries`（MyBatis 只读 mapper `quality-eval-mapper.xml`） | 按 `(item_id, version)` 取最新 `SUCCESS` 或最新任务 |
 | 详情接口 | 7 个详情接口（发布者、游客、登录用户、运营审核、运营资产管理、OpenAPI 免登/鉴权）+ `AssetDetailResponseAssembler` + 新增 `QualityEvalQueryService` | 取资产最新 `PUBLISHED` 版本的测评，换算展示分与评级，按视角裁剪字段，见 3.2.4 |
-| OpenAPI 契约 | `common.yaml` 新增 `QualityEval` 等 5 个 schema；`assetservice.yaml` 5 个、`aihub-openapi.yaml` 2 个详情 Item schema 增加 `quality_eval` | 见 3.2.4-C/D |
+| OpenAPI 契约 | `common.yaml` 新增 `QualityEval` 等 5 个 schema；`assetservice.yaml` 5 个、`aihub-openapi.yaml` 2 个详情 Item schema 增加 `quality_eval`；`PublishItemVisibility`、`ItemVisibility`、`AssetQueryVisibility` 增加 `eval_visibility` | 见 3.2.4-C/D/G |
 | 配置项 | `assetservice.quality-eval.*` | `endpoint`、`compensate-cron`、`batch-size`、`lookback-days`、`max-failures`、`retry-interval`、评级阈值 |
 
-**数据库增量（平台表）**：无。仅新增开关数据：
+**数据库增量（平台表）**：资产表与申请表各新增 1 列，另新增开关数据：
 
 ```sql
+ALTER TABLE t_ai_item ADD COLUMN IF NOT EXISTS eval_visibility VARCHAR(16) NOT NULL DEFAULT 'OWNER_ONLY'
+    CHECK (eval_visibility IN ('ALL_USERS', 'OWNER_ONLY'));
+ALTER TABLE t_ai_item_apply ADD COLUMN IF NOT EXISTS eval_visibility VARCHAR(16) NOT NULL DEFAULT 'OWNER_ONLY'
+    CHECK (eval_visibility IN ('ALL_USERS', 'OWNER_ONLY'));
+COMMENT ON COLUMN t_ai_item.eval_visibility IS '评测结果公开范围（仅skills生效）：ALL_USERS=所有用户可见，OWNER_ONLY=仅资产所属vendor可见';
+COMMENT ON COLUMN t_ai_item_apply.eval_visibility IS '评测结果公开范围申请值，审核通过或即时修改时同步到t_ai_item';
+
 INSERT INTO t_ui_feature_switch (feature, feature_switch) VALUES ('skill_quality_eval_switch', FALSE);
 INSERT INTO t_ui_feature_switch (feature, feature_switch) VALUES ('skill_quality_eval_backfill_switch', FALSE);
 ```
@@ -750,11 +807,12 @@ erDiagram
 - **版本口径**：7 个接口统一取资产**最新 `PUBLISHED` 版本**的测评，与接口当前展示的是最新申请还是正式版无关（D-1、D-4 展示的可能是审核中版本），以 `quality_eval.version` 标明对应版本；
 - **OpenAPI 严格模式**：`OpenApiGuestDetailItem` / `OpenApiUserDetailItem` 为 `additionalProperties: false`，必须显式在 `properties` 中声明 `quality_eval`，否则契约校验失败；
 - `dev_lzy` 中不存在 OpenAPI 发布者详情接口（安全检测 api-spec 附录中的 `/items/me/{item_id}` 在当前代码中未找到），发布者视角仅 D-1；若后续新增，按「概览 + 子项」口径同步挂载；
+- **公开范围过滤**：资产 `eval_visibility = OWNER_ONLY` 且调用者不是资产所属 vendor 时，D-2、D-3、D-6、D-7 不返回 `quality_eval`；D-1 与 D-4、D-5 不受影响，见 3.1.10；
 - 接口路径、鉴权、错误码均不变，无新增 IAM Action。
 
 **B. 各接口字段裁剪矩阵**
 
-| 字段 | D-2 / D-6 游客 | D-3 / D-7 登录用户 | D-3 / D-7 作者本人 | D-1 发布者 | D-4 / D-5 运营 |
+| 字段（资产 `eval_visibility = ALL_USERS`） | D-2 / D-6 游客 | D-3 / D-7 登录用户 | D-3 / D-7 作者本人 | D-1 发布者 | D-4 / D-5 运营 |
 |---|---|---|---|---|---|
 | `status`、`version` | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `evaluated_at`、`eval_mode`、`overall_score`、`rating`、`summary_text`、`lift`（仅 `FULL`） | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -763,6 +821,7 @@ erDiagram
 | `task_id`、`evaluator_version`、`agent_model`、`judge_model` | ❌ | ❌ | ❌ | ❌ | ✅ |
 | 测评用例与判定（`report.cases`） | ❌ | ❌ | ❌ | ❌ | ❌（仅库内留存） |
 
+- `eval_visibility = OWNER_ONLY` 时，「游客」「登录用户」两列整个 `quality_eval` 均不返回，其余列不变；
 - 不返回的字段**直接不序列化**（`NON_NULL`），而非返回空数组；
 - `status ≠ SUCCESS` 时仅返回 `status`、`version`（运营额外返回 `task_id`，便于排查）。
 
@@ -987,9 +1046,49 @@ D-4 / D-5 运营详情：在 D-1 基础上多 `task_id`、`evaluator_version`、
 | D-5 | 运营资产详情执行器 | 视角 = OPERATOR |
 | D-6 / D-7 | OpenAPI 详情执行器（`OpenApiGuestItemDetailResult` / 用户详情） | 同 D-2 / D-3 |
 
-- 新增 `QualityEvalQueryService.latestPublished(itemId, viewer)`：① 查 `t_ai_item_version` 中该资产最新 `PUBLISHED` 版本；② 查该版本最新 `SUCCESS` 任务，无则查最新任务推导状态（见 3.1.2）；③ 原值 ×5 取 1 位小数、按阈值算评级；④ 按视角裁剪；7 个接口共用；
+- 新增 `QualityEvalQueryService.latestPublished(itemId, viewer)`：⓪ 视角为 PUBLIC 且 `t_ai_item.eval_visibility = OWNER_ONLY` 时直接返回 `null`（不查测评表）；① 查 `t_ai_item_version` 中该资产最新 `PUBLISHED` 版本；② 查该版本最新 `SUCCESS` 任务，无则查最新任务推导状态（见 3.1.2）；③ 原值 ×5 取 1 位小数、按阈值算评级；④ 按视角裁剪；7 个接口共用；
 - 仅 `item_type = skills` 调用，其他类型字段为 `null` 不序列化；
 - 读取失败（测评表异常）不影响详情主体：记录告警，`quality_eval` 降级为 `{"status": "NOT_EVALUATED"}`。
+
+**G. 评测结果公开范围的契约变更（`assetservice.yaml`）**
+
+| schema | 用途 | 变更 |
+|---|---|---|
+| `PublishItemVisibility` | 发布请求 `item_visibility` | 新增可选 `eval_visibility`；不传沿用申请值，申请无值取 `OWNER_ONLY` |
+| `ItemVisibility` | 修改请求 `item_visibility` | 新增可选 `eval_visibility`；已上架且仅改可见配置时即时生效 |
+| `AssetQueryVisibility` | 详情响应 `item_visibility`（被发布者、游客、审核、运营资产详情共用） | 新增 `eval_visibility`（`NON_NULL`），**仅 D-1 发布者详情填充**，取正式表生效值；另增 `pending_eval_visibility`（`NON_NULL`），仅当最新申请值与生效值不同时返回，供前端提示「发布后生效」；游客、审核、运营资产详情均不填充 |
+
+```yaml
+    PublishItemVisibility:          # ItemVisibility 同样新增
+      properties:
+        # ...visibility、pre_application 不变
+        eval_visibility:
+          type: string
+          enum: [ALL_USERS, OWNER_ONLY]
+          description: '评测结果公开范围（仅skills生效）：ALL_USERS=所有用户可见，OWNER_ONLY=仅自己可见。可选，不传沿用当前值，默认OWNER_ONLY；与visibility相互独立。'
+    AssetQueryVisibility:
+      properties:
+        # ...既有字段不变
+        eval_visibility:
+          type: string
+          enum: [ALL_USERS, OWNER_ONLY]
+          description: '评测结果公开范围生效值，仅发布者详情返回。'
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)'
+        pending_eval_visibility:
+          type: string
+          enum: [ALL_USERS, OWNER_ONLY]
+          description: '最新申请中与生效值不同的公开范围，审核通过后生效；仅发布者详情返回。'
+          x-field-extra-annotation: '@com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)'
+```
+
+示例：作者经 D-1 查看，已设为仅自己可见：
+
+```json
+"item_visibility": {"visibility": "public", "pre_application": 0, "eval_visibility": "OWNER_ONLY"},
+"quality_eval": {"status": "SUCCESS", "version": "1.2.0", "overall_score": 4.2, "...": "..."}
+```
+
+同一资产，非作者经 D-2 查看：响应中无 `quality_eval`，`item_visibility` 中无 `eval_visibility`。
 
 ### 3.3 内部机机接口
 
@@ -1128,7 +1227,7 @@ D-4 / D-5 运营详情：在 D-1 基础上多 `task_id`、`evaluator_version`、
 ### 6.2 安全隐私要点
 
 - **认证**：对外复用既有详情接口认证；机机认证复用 HMAC 规范；
-- **越权**：子项与任务元数据按入口在服务端裁剪，用例与轨迹不经任何接口返回；
+- **越权**：评测结果公开范围在服务端按正式生效值与调用者 vendor 判定，`OWNER_ONLY` 时非作者接口不返回 `quality_eval`；子项与任务元数据按入口在服务端裁剪，用例与轨迹不经任何接口返回；
 - **隐私**：不新增个人数据收集；测评数据仅源于 Skill 内容与自动生成用例；
 - **免责**：前端固定展示免责声明。
 
@@ -1138,7 +1237,8 @@ D-4 / D-5 运营详情：在 D-1 基础上多 `task_id`、`evaluator_version`、
 
 - `ai-gallery-assetservice/docs/design/skill/` 新增 Skill 质量测评设计；
 - `common.yaml` 新增 `QualityEval` 系列 schema；`assetservice.yaml`（D-1～D-5）、`aihub-openapi.yaml`（D-6、D-7）详情 Item 增加 `quality_eval`，同步 `docs/guides/openapi.md`；
-- `GLOSSARY.md` 补充「质量测评」「测评维度」「Skill Lift」「测评算法版本」术语；
+- `assetservice.yaml` 的 `PublishItemVisibility`、`ItemVisibility`、`AssetQueryVisibility` 增加 `eval_visibility`（见 3.2.4-G）；
+- `GLOSSARY.md` 补充「质量测评」「测评维度」「Skill Lift」「测评算法版本」「评测结果公开范围」术语；
 - `api-spec.md` 增补 `POST /internal/v1/evals` 契约与详情字段。
 
 ---
@@ -1170,7 +1270,7 @@ D-4 / D-5 运营详情：在 D-1 基础上多 `task_id`、`evaluator_version`、
 | E5 | 基线与 Lift | 跑基线组（仅正例）；Lift = 任务成效差值，单独展示，不计入总分 |
 | E6 | 触发 | 审核通过 `afterCommit` 异步提交，失败仅告警；平台补偿调度兜底；无完成回调，平台读库 |
 | E7 | 存量 | 补测每个资产最新已发布版本；补偿调度每 10 分钟最多 5 个，新版本优先，存量按 `gmt_modified DESC` |
-| E8 | 数据归属 | 平台表零变更；`t_ai_item_eval_task` 测评服务独占写、平台只读 |
+| E8 | 数据归属 | 平台表不加测评字段（仅 E28 新增展示配置列）；`t_ai_item_eval_task` 测评服务独占写、平台只读 |
 | E9 | 失败处理 | 任务内重试 1 次；补偿调度 1 小时后重提，累计 3 次止；环境类 trial 失败重试 1 次后剔除，有效正例 < 50% 任务失败 |
 | E10 | 分值刻度 | 落库 0–1 原值；展示 0–5 保留 1 位小数，评级中文由前端映射 |
 | E11 | 维度命名 | 安全可信、规范正确、场景适配、任务成效、运行效能；库内与接口使用英文枚举 key |
@@ -1190,3 +1290,9 @@ D-4 / D-5 运营详情：在 D-1 基础上多 `task_id`、`evaluator_version`、
 | E25 | 静态测评方法 | 结构类确定性规则计分 + 1 次 LLM rubric（1–5 档锚点，分数由代码计算）；词法启发类规则由 rubric 取代；不做 LLM 逐条复核 |
 | E26 | 静态规则清单 | 见 3.1.7（参考 skill-validator、SkillEvaluator Tier 1、skillsbench rubric）；不重复平台发布前规范检查；安全类扫描复用 skillaudit |
 | E27 | 测评模式 | `eval_mode = STATIC / FULL` 由测评服务配置决定并落库；`STATIC` 不产出 Lift、不依赖 Kata；模式切换伴随 `evaluator_version` 提升 |
+| E28 | 公开范围模型 | 资产级 `eval_visibility`（`ALL_USERS` / `OWNER_ONLY`），`t_ai_item` 存生效值、`t_ai_item_apply` 存申请值；仅 `skills` 生效；「自己」= 资产所属 vendor |
+| E29 | 默认值 | `OWNER_ONLY`（含存量）；作者主动开放，批量代设走运营 SQL |
+| E30 | 与可见性的关系 | 与 `visibility`、`pricing_type` 相互独立，不联动、不强制 |
+| E31 | 修改方式 | 经 `item_visibility.eval_visibility` 在发布、修改时传入（可选）；已上架仅改可见配置即时生效不走审核，否则随申请审核通过同步；不写操作记录；无运营代改入口 |
+| E32 | 读取口径 | `OWNER_ONLY` 时非作者不返回 `quality_eval`；作者任意入口可见；运营不受限；按正式生效值判定 |
+| E33 | 作者端感知 | 发布者详情返回生效值及待生效值；测评 Tab 显示角标与快捷切换；审核详情与审核列表不返回该字段 |
