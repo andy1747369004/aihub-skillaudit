@@ -22,7 +22,7 @@
 4. 提供运营重扫接口，校验失败任务资格，更新审核状态并记录操作。 [第 299–323 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L299-L323) 卢柱  3.1.4
 5. 扩展用户详情、运营审核列表和详情接口，返回对应身份可见的扫描结果。 [第 539–541 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L539-L541) 卢柱 3.2.2 资产平台服务设计 -> 既有接口增量字段：
 6. 校验报告访问权限，为游客、登录用户和运营签发临时链接并记录审计日志。 [第 459–474 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L459-L474)、[第 907 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L907)
-7. 在人工审核后回写审核结论，按最新已发布版本更新安全标识，落实付费商用和跨云同步限制。 [第 436–453 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L436-L453) 卢柱
+7. 在人工审核后回写审核结论，按最新已发布版本更新安全标识，落实付费商用和跨云同步限制。 [第 436–453 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L436-L453) 卢柱 3.1.8 运营审核流程 A->>D: 通过时按最新已发布版本重算 、 3.1.9 安全标识与商用限制
 8. 
 
 ## 安全检测服务
