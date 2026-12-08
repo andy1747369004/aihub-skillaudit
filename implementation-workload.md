@@ -19,7 +19,7 @@
 1. 增加扫描开关、版本扫描状态、关联任务 ID 和资产安全标识字段。 [第 512–526 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L512-L526)
 2. 在发布检查中提交扫描，同版本已有有效结论时复用，提交失败时重试并转人工审核。 [第 280–296 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L280-L296)
 3. 接收完成回调并定时对账，将待审核的高风险版本自动驳回，对已上架的高风险版本告警。 [第 366–398 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L366-L398)
-4. 提供运营重扫接口，校验失败任务资格，更新审核状态并记录操作。 [第 299–323 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L299-L323) 卢柱
+4. 提供运营重扫接口，校验失败任务资格，更新审核状态并记录操作。 [第 299–323 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L299-L323) 卢柱  3.1.4
 5. 扩展用户详情、运营审核列表和详情接口，返回对应身份可见的扫描结果。 [第 539–541 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L539-L541) 卢柱
 6. 校验报告访问权限，为游客、登录用户和运营签发临时链接并记录审计日志。 [第 459–474 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L459-L474)、[第 907 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L907)
 7. 在人工审核后回写审核结论，按最新已发布版本更新安全标识，落实付费商用和跨云同步限制。 [第 436–453 行](https://github.com/lzyu/aihub-skillaudit/blob/54d79fe413da04ae0d0fe779a81bffa537aa3c0c/detailed-design.md?plain=1#L436-L453) 卢柱
