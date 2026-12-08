@@ -296,7 +296,7 @@ flowchart TD
 - 提交扫描失败在本次执行内退避重试 1 次（默认 2s），不跨调度轮次累计，不新增重试计数字段；
 - 所有短事务沿用现有做法：提交前校验租约有效，并以申请 `gmt_modified` 做条件更新，防止过期结果覆盖。
 
-#### 3.1.4 运营管理台手动重扫流程（仅覆盖检测执行失败任务）
+#### 3.1.4 运营管理台手动重扫流程（仅覆盖检测执行失败任务） 卢柱3.1.4
 
 运营人员在管理台针对之前**检测服务执行失败**的版本发起重扫（`POST /api/aigallery-web-manager/global/rest/aigalleryservice/v1/item/{item_id}/security-rescan`）：
 
@@ -536,7 +536,7 @@ INSERT INTO t_ui_feature_switch (feature, feature_switch) VALUES ('skill_securit
   - 运营管理面：`GET /api/aigallery-web-manager/global/rest/aigalleryservice/v1/item/{item_id}/attachments/download-url`
 - 新增管理面失败重扫接口：
   - `POST /api/aigallery-web-manager/global/rest/aigalleryservice/v1/item/{item_id}/security-rescan`
-- 既有接口增量字段：
+- 既有接口增量字段：卢柱 
   - `GET /items/me/{item_id}`、`GET /items/user/{item_id}`、`GET /items/guest/{item_id}`：`item_repo.version[]` 增加 `security_scan_status`、`security_score`；消费者/游客 `item_basic` 增加 `safety_flag`；
   - 管理面审核列表支持 `WAIT_CHECK`（待扫描）/ `WAIT_APPROVE`（可审核）筛选；管理面审核详情增加 `security_scan_status`、`security_score`、`risk_counts`、`scan_task_id` 摘要。
 
